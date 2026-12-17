@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "deckvox"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Local-first, low-RAM OpenAI-compatible ASR server and hardware-triggered continuous dictation daemon for Steam Deck and Linux Wayland."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -39,9 +39,14 @@ deckvox-server = "voice_server:main"
 deckvox-daemon = "dictation_daemon:main"
 deckvox-cli = "voice_cli:main"
 
+[tool.hatch.version]
+path = "deckvox_version.py"
+
 [tool.hatch.build.targets.wheel]
 packages = ["."]
 only-include = [
+    "deckvox_config.py",
+    "deckvox_version.py",
     "voice_server.py",
     "dictation_daemon.py",
     "voice_commands.py",

@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
+### Added
+- Shared `deckvox_config.py` module: single implementation of env > TOML > default precedence plus config schema validation; `deckvox config check` reports invalid values and unknown/misspelled keys, and `deckvox doctor` checks models, tools, devices, permissions, services, server health/auth, and stale unit symlinks with actionable fixes.
+- `dictation.log_transcripts` (env `DICTATION_LOG_TRANSCRIPTS`, default `false`): transcript text is no longer written to journald at INFO; only character counts are logged unless explicitly enabled.
+- `scripts/uninstall.sh` to remove user units, stale symlink targets, and the desktop launcher (optional `--purge-models` / `--purge-config`).
+- `install-user-service.sh` now removes stale pre-Game-Mode `default.target.wants` symlinks automatically and forwards `DICTATION_LOG_TRANSCRIPTS`.
+- Single-sourced version via `deckvox_version.py` (hatchling dynamic version + runtime imports).
+
 ### Fixed (swarm review rounds 1-5)
 - Daemon no longer dies on transient clipboard/HUD/thread errors; clipboard restore lifecycle fixed (no stranded transcripts, history only for successful pastes); segment clearing always backspaces (never `Ctrl+Z`); single-instance guard; stitch backspaces fail closed on unknown focus.
 - ASR server: decoded-audio duration cap, ffmpeg stdin-pipe decoding (playlist local-file reads blocked), request guards (body size, Host/Origin, optional `VOICE_API_TOKEN`), OpenAI error envelope, `verbose_json`, cancellation-safe model lock.
