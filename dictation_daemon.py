@@ -59,16 +59,16 @@ except ImportError:  # pragma: no cover
     OpenCC = None  # type: ignore[assignment,misc]
 
 import voice_commands
+from deckvox_config import (
+    cfg_bool,
+    cfg_float,
+    cfg_int,
+    cfg_str,
+    load_toml_data,
+    section_dict,
+)
+from deckvox_version import __version__
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover
-    try:
-        import tomli as tomllib  # Python 3.10 (declared dependency in pyproject)
-    except ImportError:
-        tomllib = None  # type: ignore[assignment]
-
-__version__ = "0.3.0"
 
 def _resolve_log_level(env_key: str) -> int:
     raw = os.environ.get(env_key, "INFO").upper()
@@ -97,85 +97,36 @@ CONFIG_FILE = Path(
 
 
 def _load_toml_sections(path: Path) -> tuple[dict[str, object], dict[str, str], dict[str, object]]:
-    if tomllib is None or not path.is_file():
-        return {}, {}, {}
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        section = data.get("dictation", data)
-        dict_cfg = section if isinstance(section, dict) else {}
-        raw_vocab = data.get("vocabulary", {})
-        vocab: dict[str, str] = {}
-        if isinstance(raw_vocab, dict):
-            for k, v in raw_vocab.items():
-                ks = str(k).strip()
-                if ks and isinstance(v, str):
-                    vocab[ks] = v
-        raw_server = data.get("server", {})
-        server_cfg = raw_server if isinstance(raw_server, dict) else {}
-        return dict_cfg, vocab, server_cfg
-    except Exception as exc:
-        logger.warning("Failed to parse config %s: %s", path, exc)
-        return {}, {}, {}
+    data = load_toml_data(path, logger)
+    raw_dict = data.get("dictation", data)
+    dict_cfg = raw_dict if isinstance(raw_dict, dict) else {}
+    raw_vocab = data.get("vocabulary", {})
+    vocab: dict[str, str] = {}
+    if isinstance(raw_vocab, dict):
+        for k, v in raw_vocab.items():
+            ks = str(k).strip()
+            if ks and isinstance(v, str):
+                vocab[ks] = v
+    return dict_cfg, vocab, section_dict(data, "server")
 
 
 _CFG, VOCABULARY_ALIASES, _SERVER_CFG = _load_toml_sections(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    # Precedence: non-empty env > present-but-empty env (=> default; this is how the
-    # installer forwards "reset this key" for TOML values) > non-empty TOML > default.
-    # Empty TOML placeholders (models_dir = "", vad_model = "") fall back to the default
-    # instead of collapsing to "." paths. Returned values are stripped.
-    if env_key in os.environ:
-        env_val = os.environ[env_key].strip()
-        return env_val if env_val else default
-    val = _CFG.get(toml_key)
-    if val is None:
-        return default
-    text = str(val).strip()
-    return text if (text or default == "") else default
+    return cfg_str(_CFG, env_key, toml_key, default)
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
-    if env_key in os.environ:
-        return os.environ[env_key].strip().lower() not in ("0", "false", "no", "off", "")
-    val = _CFG.get(toml_key)
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.strip().lower() not in ("0", "false", "no", "off", "")
-    if isinstance(val, int):
-        return bool(val)
-    return default
+    return cfg_bool(_CFG, env_key, toml_key, default)
 
 
 def _cfg_float(env_key: str, toml_key: str, default: float) -> float:
-    """Parse a finite float from env or TOML (quoted numeric strings coerced too);
-    warn and fall back to the default on bad values instead of crashing at import."""
-    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        logger.warning("Invalid numeric value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    if not math.isfinite(value):
-        logger.warning("Non-finite numeric value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    return value
+    return cfg_float(_CFG, env_key, toml_key, default, logger)
 
 
 def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
-    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        value = int(raw) if isinstance(raw, int) else int(float(raw))  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        logger.warning("Invalid integer value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    return value
+    return cfg_int(_CFG, env_key, toml_key, default, logger)
 
 
 def _models_dir_cfg() -> Path:
@@ -209,6 +160,7 @@ HUD_IDLE_CLOSE_SEC = max(0.0, _cfg_float("DICTATION_HUD_IDLE_CLOSE", "hud_idle_c
 HUD_COMMIT_HOLD_SEC = max(0.5, _cfg_float("DICTATION_HUD_COMMIT_HOLD", "hud_commit_hold_seconds", 4.0))
 ENABLE_LIVE_PREVIEW = _cfg_bool("DICTATION_LIVE_PREVIEW", "live_preview", False)
 ENABLE_VOICE_COMMANDS = _cfg_bool("DICTATION_VOICE_COMMANDS", "voice_commands", True)
+LOG_TRANSCRIPTS = _cfg_bool("DICTATION_LOG_TRANSCRIPTS", "log_transcripts", False)
 CHINESE_VARIANT = _cfg_str("DICTATION_CHINESE_VARIANT", "chinese_variant", "none").strip().lower()
 PREVIEW_THREADS = max(1, _cfg_int("DICTATION_PREVIEW_THREADS", "preview_threads", 2))
 VOICE_SERVER_URL = _cfg_str("VOICE_SERVER_URL", "server_url", "http://127.0.0.1:8765")
@@ -3161,7 +3113,10 @@ class ContinuousDictationDaemon:
                 self._saved_clip = self.clipboard.snapshot()
 
         if not self.clipboard.set_text(out_text):
-            logger.warning("No clipboard backend available; transcript: %s", out_text)
+            if LOG_TRANSCRIPTS:
+                logger.warning("No clipboard backend available; transcript: %s", out_text)
+            else:
+                logger.warning("No clipboard backend available; transcript (%d chars) not copied", len(out_text))
             # Clipboard was not overwritten; if an earlier paste left a pending restore,
             # honor it now instead of stranding the previous transcript on the clipboard.
             self._schedule_clip_restore()
@@ -3170,7 +3125,10 @@ class ContinuousDictationDaemon:
         if not self.kbd.available:
             # Clipboard-only mode: the transcript IS the delivery mechanism, so it stays on
             # the clipboard for a manual paste — do not restore the old snapshot over it.
-            logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
+            if LOG_TRANSCRIPTS:
+                logger.info("Transcript copied to clipboard (uinput disabled): %s", out_text)
+            else:
+                logger.info("Transcript (%d chars) copied to clipboard (uinput disabled)", len(out_text))
             if record_history:
                 self._record_transcript_history(text)
             with self._clip_lock:
@@ -3406,7 +3364,12 @@ class ContinuousDictationDaemon:
                         latency_ms=data.get("latency_ms"),
                         rtf=data.get("rtf"),
                     )
-                    logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
+                    if LOG_TRANSCRIPTS:
+                        logger.info("(%sms, RTF=%s): %s", data.get("latency_ms"), data.get("rtf"), text)
+                    else:
+                        logger.info(
+                            "(%sms, RTF=%s): %d chars", data.get("latency_ms"), data.get("rtf"), len(text)
+                        )
                     if leading_bs > 0:
                         paste_ok = self._paste_text(paste_payload, record_history=False, leading_backspaces=leading_bs)
                         if paste_ok:

@@ -21,7 +21,6 @@ import gc
 import io
 import ipaddress
 import logging
-import math
 import os
 import re
 import resource
@@ -46,15 +45,9 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-try:
-    import tomllib  # Python 3.11+
-except ImportError:  # pragma: no cover
-    try:
-        import tomli as tomllib  # Python 3.10 (declared dependency in pyproject)
-    except ImportError:
-        tomllib = None  # type: ignore[assignment]
+from deckvox_config import cfg_bool, cfg_float, cfg_int, cfg_str, load_toml_data, section_dict
+from deckvox_version import __version__
 
-__version__ = "0.3.0"
 
 def _resolve_log_level(env_key: str) -> int:
     raw = os.environ.get(env_key, "INFO").upper()
@@ -80,78 +73,26 @@ CONFIG_FILE = Path(
 
 
 def _load_server_config(path: Path) -> dict[str, object]:
-    if tomllib is None or not path.is_file():
-        return {}
-    try:
-        data = tomllib.loads(path.read_text(encoding="utf-8"))
-        section = data.get("server", {})
-        return section if isinstance(section, dict) else {}
-    except Exception as exc:
-        logger.warning("Failed to parse config %s: %s", path, exc)
-        return {}
+    return section_dict(load_toml_data(path, logger), "server")
 
 
 _CFG = _load_server_config(CONFIG_FILE)
 
 
 def _cfg_str(env_key: str, toml_key: str, default: str) -> str:
-    # Precedence: non-empty env > present-but-empty env (=> default; this is how the
-    # installer forwards "reset this key" for TOML values) > non-empty TOML > default.
-    # Empty TOML placeholders (models_dir = "", vad_model = "") fall back to the default
-    # instead of collapsing to "." paths. Returned values are stripped.
-    if env_key in os.environ:
-        env_val = os.environ[env_key].strip()
-        return env_val if env_val else default
-    val = _CFG.get(toml_key)
-    if val is None:
-        return default
-    text = str(val).strip()
-    return text if (text or default == "") else default
+    return cfg_str(_CFG, env_key, toml_key, default)
 
 
 def _cfg_bool(env_key: str, toml_key: str, default: bool) -> bool:
-    if env_key in os.environ:
-        return os.environ[env_key].strip().lower() not in ("0", "false", "no", "off", "")
-    val = _CFG.get(toml_key)
-    if isinstance(val, bool):
-        return val
-    if isinstance(val, str):
-        return val.strip().lower() not in ("0", "false", "no", "off", "")
-    if isinstance(val, int):
-        return bool(val)
-    return default
+    return cfg_bool(_CFG, env_key, toml_key, default)
 
 
 def _cfg_float(env_key: str, toml_key: str, default: float) -> float:
-    """Parse a finite float from env or TOML; warn and fall back to default on bad values.
-
-    TOML strings holding numbers ("1.5") are coerced too, so quoted config values are not
-    silently ignored while bad env values crash at import.
-    """
-    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        logger.warning("Invalid numeric value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    if not math.isfinite(value):
-        logger.warning("Non-finite numeric value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    return value
+    return cfg_float(_CFG, env_key, toml_key, default, logger)
 
 
 def _cfg_int(env_key: str, toml_key: str, default: int) -> int:
-    raw: object = os.environ[env_key] if env_key in os.environ else _CFG.get(toml_key)
-    if raw is None or isinstance(raw, bool):
-        return default
-    try:
-        value = int(raw) if isinstance(raw, int) else int(float(raw))  # type: ignore[arg-type]
-    except (TypeError, ValueError, OverflowError):
-        logger.warning("Invalid integer value for %s=%r; using default %s", env_key, raw, default)
-        return default
-    return value
+    return cfg_int(_CFG, env_key, toml_key, default, logger)
 
 
 MODELS_DIR = Path(_cfg_str("VOICE_MODELS_DIR", "models_dir", str(BASE_DIR / "models")))

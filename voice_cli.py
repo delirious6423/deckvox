@@ -35,7 +35,9 @@ import httpx
 import numpy as np
 import soundfile as sf
 
-__version__ = "0.3.0"
+from deckvox_config import load_toml_data, section_dict, validate_config_file
+from deckvox_version import __version__
+
 DEFAULT_URL = (os.environ.get("VOICE_SERVER_URL") or "").strip() or "http://127.0.0.1:8765"
 
 
@@ -374,6 +376,237 @@ def cmd_selftest(args: argparse.Namespace) -> None:
             print(f"Unload attempt failed: {unload_exc}", file=sys.stderr)
 
 
+def _config_path() -> Path:
+    xdg_cfg = (os.environ.get("XDG_CONFIG_HOME") or "").strip() or str(Path.home() / ".config")
+    return Path((os.environ.get("DECKVOX_CONFIG") or "").strip() or str(Path(xdg_cfg) / "deckvox" / "config.toml"))
+
+
+def cmd_config(args: argparse.Namespace) -> None:
+    path = _config_path()
+    print(f"Config: {path}" + ("" if path.is_file() else " (not present; using built-in defaults)"))
+    issues = validate_config_file(path)
+    for issue in issues:
+        print(f"  {issue.format()}")
+    errors = [i for i in issues if i.level == "error"]
+    if errors:
+        print(f"{len(errors)} error(s) found.")
+        sys.exit(1)
+    print("Config OK." if issues else "Config OK (no issues).")
+
+
+def _check_result(results: list[tuple[str, str, str]], status: str, name: str, detail: str) -> None:
+    results.append((status, name, detail))
+    print(f"  [{status}] {name}: {detail}")
+
+
+def cmd_doctor(args: argparse.Namespace) -> None:
+    """Check the local Deckvox environment and print actionable fixes."""
+    import ipaddress
+
+    results: list[tuple[str, str, str]] = []
+    print("Deckvox doctor")
+
+    # 1. Config validation
+    cfg_path = _config_path()
+    issues = validate_config_file(cfg_path)
+    errs = [i for i in issues if i.level == "error"]
+    warns = [i for i in issues if i.level == "warning"]
+    if errs:
+        _check_result(results, "FAIL", "config", f"{cfg_path} has {len(errs)} invalid value(s)")
+    elif warns:
+        _check_result(results, "WARN", "config", f"{cfg_path} has {len(warns)} unknown key(s)/section(s)")
+    else:
+        _check_result(
+            results,
+            "PASS",
+            "config",
+            str(cfg_path) if cfg_path.is_file() else "no config file (built-in defaults)",
+        )
+    for issue in issues:
+        print(f"         {issue.format()}")
+
+    data = load_toml_data(cfg_path)
+    server_cfg = section_dict(data, "server")
+
+    # 2. Models
+    base_dir = Path(__file__).resolve().parent
+    raw_models = (os.environ.get("VOICE_MODELS_DIR") or "").strip()
+    if not raw_models and "VOICE_MODELS_DIR" not in os.environ:
+        raw_models = str(server_cfg.get("models_dir") or "").strip()
+    models_dir = Path(raw_models) if raw_models else base_dir / "models"
+    asr_name = (os.environ.get("VOICE_ASR_MODEL") or "").strip() or str(
+        server_cfg.get("asr_model") or "sherpa-onnx-qwen3-asr-0.6B-int8-2026-03-25"
+    )
+    asr_dir = models_dir / asr_name
+    asr_markers = ("conv_frontend.onnx", "encoder.int8.onnx", "decoder.int8.onnx", "tokenizer")
+    missing_asr = [m for m in asr_markers if not (asr_dir / m).exists()]
+    if missing_asr:
+        _check_result(
+            results,
+            "FAIL",
+            "ASR model",
+            f"missing {', '.join(missing_asr)} in {asr_dir} (run: bash scripts/setup.sh)",
+        )
+    else:
+        _check_result(results, "PASS", "ASR model", str(asr_dir))
+    vad_file = models_dir / "silero_vad.onnx"
+    if vad_file.is_file():
+        _check_result(results, "PASS", "VAD model", str(vad_file))
+    else:
+        _check_result(results, "FAIL", "VAD model", f"missing {vad_file} (run: bash scripts/setup.sh)")
+
+    # 3. Server health
+    url = (args.url or "").strip().rstrip("/") or DEFAULT_URL
+    try:
+        resp = httpx.get(f"{url}/health", timeout=4.0, headers=_auth_headers())
+        if resp.status_code == 401:
+            _check_result(results, "FAIL", "server", "401 unauthorized (set VOICE_API_TOKEN for the CLI)")
+        elif resp.status_code >= 400:
+            _check_result(results, "FAIL", "server", f"HTTP {resp.status_code} from {url}/health")
+        else:
+            body = resp.json()
+            loaded = "loaded" if body.get("asr_loaded") else "unloaded (lazy)"
+            _check_result(
+                results,
+                "PASS",
+                "server",
+                f"{url} v{body.get('version', '?')}, ASR {loaded}, RSS {body.get('current_rss_mb', '?')} MB",
+            )
+    except (httpx.HTTPError, ValueError) as exc:
+        _check_result(
+            results,
+            "FAIL",
+            "server",
+            f"unreachable at {url}: {exc} (systemctl --user start deckvox-server.service)",
+        )
+
+    # 4. Server bind/token safety
+    host = (os.environ.get("VOICE_HOST") or "").strip() or str(server_cfg.get("host") or "127.0.0.1")
+    token = (os.environ.get("VOICE_API_TOKEN") or "").strip() or str(server_cfg.get("api_token") or "")
+    norm_host = host.strip("[]")
+    try:
+        loopback = norm_host.lower() == "localhost" or ipaddress.ip_address(norm_host).is_loopback
+    except ValueError:
+        loopback = norm_host.lower() == "localhost"
+    if not loopback and not token:
+        _check_result(results, "FAIL", "auth", f"host {host!r} is non-loopback but no api_token/VOICE_API_TOKEN is set")
+    else:
+        _check_result(results, "PASS", "auth", "loopback bind" if loopback else "token set for non-loopback bind")
+
+    # 5. Runtime tools & devices
+    for tool, required, hint in (
+        ("pw-record", True, "install PipeWire utilities"),
+        ("pw-play", False, "chimes disabled without it"),
+        ("systemctl", False, "service control unavailable"),
+    ):
+        found = shutil.which(tool)
+        _check_result(results, "PASS" if found else ("FAIL" if required else "WARN"), tool, found or hint)
+
+    clip = next((shutil.which(t) for t in ("wl-copy", "xclip", "xsel")), None)
+    if clip:
+        _check_result(results, "PASS", "clipboard", clip)
+    elif shutil.which("qdbus6") or shutil.which("qdbus"):
+        _check_result(results, "PASS", "clipboard", "KDE D-Bus clipboard")
+    else:
+        _check_result(results, "FAIL", "clipboard", "no wl-copy/xclip/xsel/qdbus6 found")
+
+    uinput = Path("/dev/uinput")
+    if uinput.exists() and os.access(uinput, os.W_OK):
+        _check_result(results, "PASS", "/dev/uinput", "writable (auto-paste enabled)")
+    else:
+        _check_result(results, "WARN", "/dev/uinput", "not writable (clipboard-only mode)")
+
+    deck_hid = None
+    for hid in sorted(Path("/dev").glob("hidraw*")):
+        try:
+            uevent = Path(f"/sys/class/hidraw/{hid.name}/device/uevent").read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "HID_ID=0003:000028DE:00001205" in uevent.upper():
+            deck_hid = hid
+            break
+    if deck_hid is not None:
+        _check_result(
+            results,
+            "PASS" if os.access(deck_hid, os.R_OK) else "WARN",
+            "Steam Deck HID",
+            f"{deck_hid} ({'readable' if os.access(deck_hid, os.R_OK) else 'not readable'})",
+        )
+    else:
+        _check_result(results, "WARN", "Steam Deck HID", "no 28DE:1205 hidraw device (use --button none or signals)")
+
+    wayland = (os.environ.get("WAYLAND_DISPLAY") or "").strip()
+    runtime = os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    wl_sock = Path(runtime) / (wayland or "wayland-0")
+    if wayland and wl_sock.exists():
+        _check_result(results, "PASS", "Wayland", f"{wayland} ({wl_sock})")
+    else:
+        _check_result(results, "WARN", "Wayland", "WAYLAND_DISPLAY not set/socket missing (HUD may fall back to qml6)")
+
+    # 6. Installed units / stale symlinks
+    unit_dir = Path(
+        (os.environ.get("XDG_CONFIG_HOME") or "").strip() or str(Path.home() / ".config")
+    ) / "systemd" / "user"
+    units = [unit_dir / "deckvox-server.service", unit_dir / "deckvox-daemon.service"]
+    missing_units = [u.name for u in units if not u.is_file()]
+    if missing_units:
+        _check_result(
+            results,
+            "WARN",
+            "systemd units",
+            f"missing {', '.join(missing_units)} (run: bash scripts/install-user-service.sh)",
+        )
+    else:
+        _check_result(results, "PASS", "systemd units", str(unit_dir))
+    stale = [
+        p
+        for p in (unit_dir / "default.target.wants").glob("deckvox-*.service")
+        if p.is_symlink() or p.exists()
+    ]
+    if stale:
+        _check_result(
+            results,
+            "WARN",
+            "systemd stale links",
+            f"{len(stale)} default.target.wants link(s); re-run scripts/install-user-service.sh to remove",
+        )
+
+    # 7. Daemon liveness (informational)
+    daemon_running = False
+    systemctl = shutil.which("systemctl")
+    if systemctl:
+        try:
+            daemon_running = (
+                subprocess.run(
+                    [systemctl, "--user", "is-active", "--quiet", "deckvox-daemon.service"],
+                    check=False,
+                    timeout=5.0,
+                ).returncode
+                == 0
+            )
+        except (OSError, subprocess.SubprocessError):
+            daemon_running = False
+    if not daemon_running:
+        pid_file = _runtime_dir() / "dictation.pid"
+        try:
+            pid = int(pid_file.read_text(encoding="ascii").strip())
+            daemon_running = _pid_looks_like_daemon(pid)
+        except (OSError, ValueError):
+            daemon_running = False
+    _check_result(
+        results,
+        "PASS" if daemon_running else "WARN",
+        "daemon",
+        "running" if daemon_running else "not running (systemctl --user start deckvox-daemon.service)",
+    )
+
+    failed = [r for r in results if r[0] == "FAIL"]
+    warned = [r for r in results if r[0] == "WARN"]
+    print(f"Summary: {len(results) - len(failed) - len(warned)} passed, {len(warned)} warning(s), {len(failed)} failure(s)")
+    if failed:
+        sys.exit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Deckvox Local ASR CLI")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -389,6 +622,11 @@ def main() -> None:
 
     p_hist = sub.add_parser("history")
     p_hist.add_argument("--json", action="store_true", help="Print raw JSON transcript ring buffer")
+
+    p_cfg = sub.add_parser("config", help="Inspect or validate configuration")
+    p_cfg.add_argument("action", nargs="?", default="check", choices=["check"])
+
+    sub.add_parser("doctor", help="Check models, tools, devices, config, and services")
 
     p_tr = sub.add_parser("transcribe")
     p_tr.add_argument("audio")
@@ -412,6 +650,8 @@ def main() -> None:
         "cancel": cmd_cancel,
         "paste-last": cmd_paste_last,
         "history": cmd_history,
+        "config": cmd_config,
+        "doctor": cmd_doctor,
         "transcribe": cmd_transcribe,
         "ptt": cmd_ptt,
         "selftest": cmd_selftest,

@@ -49,6 +49,8 @@ systemctl --user enable --now deckvox-server.service deckvox-daemon.service
 
 > **Note on Steam Deck Desktop Layout:** `L4` is chosen as the default trigger because Valve's stock Desktop Layout maps `L4` to `Left Shift` (single taps have no desktop side effects). `R4` (`cancel_button`) is only intercepted while Deckvox is actively recording or showing its 4-second post-paste toast, preserving stock `R4` (`Page Up`) scrolling when idle.
 
+> **Desktop Mode only:** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users upgrading must re-run the installer and re-enable the units as described under [Upgrading](#upgrading) so stale `default.target.wants` symlinks are removed.
+
 ## Configuration
 
 Configure via **`~/.config/deckvox/config.toml`** (override path with `DECKVOX_CONFIG`) or environment variables (env vars override TOML; a present-but-empty env var resets that key to its built-in default, skipping the TOML value):
@@ -119,6 +121,7 @@ paste_with_shift = false      # force Ctrl+Shift+V paste (terminal-style) everyw
 chimes = true                 # play start/stop chimes via pw-play (false = silent)
 notify = true                 # desktop notifications when HUD is disabled
 voice_commands = true         # parse spoken commands ("backspace", "paste last", ...) instead of dictating them
+log_transcripts = false       # false = log only char counts to journald (full text at DEBUG only when true)
 
 [vocabulary]
 # Optional deterministic post-ASR replacements (case-insensitive whole-word for ASCII, exact for CJK)
@@ -163,6 +166,12 @@ Errors use the OpenAI envelope (`{"error": {"message", "type", "code"}}`). Uploa
 # Run live hot-load -> transcribe -> unload smoke test
 .venv/bin/deckvox selftest
 
+# Validate config.toml (catches typos in keys and invalid values)
+.venv/bin/deckvox config check
+
+# Diagnose models, tools, devices, permissions, services, and config
+.venv/bin/deckvox doctor
+
 # Monitor live Steam Deck buttons for 10 seconds
 .venv/bin/deckvox-daemon --test-buttons 10
 
@@ -183,6 +192,11 @@ bash scripts/install-user-service.sh     # REGENERATE systemd units (env forward
 systemctl --user daemon-reload
 systemctl --user restart deckvox-server.service deckvox-daemon.service
 ```
+
+To remove Deckvox, run `bash scripts/uninstall.sh` (add `--purge-models` / `--purge-config` to also delete downloaded weights or your config).
+
+> **Migration (Game Mode change):** Deckvox now runs only in Desktop Mode; it is stopped entirely in Game Mode and restarts automatically in Desktop. Existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`, and `systemctl --user restart deckvox-server.service deckvox-daemon.service` (required: `enable --now` does not restart an already-running process, so the old unit definition/HUD state would otherwise persist). Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
+
 See [CHANGELOG.md](CHANGELOG.md) for release notes and default changes (in `v0.3.0`, `mode = "hybrid"` and `hud_position = "top"` are now enabled by default unless overridden in `~/.config/deckvox/config.toml`).
 
 ## License
