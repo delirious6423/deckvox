@@ -2,18 +2,21 @@
 set -euo pipefail
 
 # Remove Deckvox user services and desktop launcher.
-# Models (~955 MB) and config are kept unless --purge-models / --purge-config are passed.
+# Models and config are kept unless --purge-models / --purge-config are passed.
 PURGE_MODELS=0
 PURGE_CONFIG=0
+PURGE_BINARIES=0
 for arg in "$@"; do
   case "${arg}" in
     --purge-models) PURGE_MODELS=1 ;;
     --purge-config) PURGE_CONFIG=1 ;;
+    --purge-binaries) PURGE_BINARIES=1 ;;
     -h|--help)
-      echo "Usage: $0 [--purge-models] [--purge-config]"
+      echo "Usage: $0 [--purge-models] [--purge-config] [--purge-binaries]"
       echo "Removes Deckvox systemd user units and the toggle .desktop launcher."
-      echo "  --purge-models  also delete ./models (downloaded ASR/VAD weights)"
-      echo "  --purge-config  also delete ~/.config/deckvox/config.toml"
+      echo "  --purge-models    also delete ./models (downloaded ASR/VAD weights)"
+      echo "  --purge-config    also delete ~/.config/deckvox/config.toml"
+      echo "  --purge-binaries  also delete bin/ and lib/ for a release install (never a source checkout)"
       exit 0
       ;;
     *)
@@ -67,9 +70,22 @@ if [[ "${PURGE_CONFIG}" == "1" && -f "${CONFIG_DIR}/config.toml" ]]; then
   echo "Removed ${CONFIG_DIR}/config.toml"
   removed=$((removed + 1))
 fi
+if [[ "${PURGE_BINARIES}" == "1" ]]; then
+  if [[ -f "${PROJECT_DIR}/CMakeLists.txt" || -d "${PROJECT_DIR}/src" || -d "${PROJECT_DIR}/.git" ]]; then
+    echo "Keeping ${PROJECT_DIR}/bin and ${PROJECT_DIR}/lib (source checkout detected)."
+  else
+    for dir in "${PROJECT_DIR}/bin" "${PROJECT_DIR}/lib"; do
+      if [[ -e "${dir}" || -L "${dir}" ]]; then
+        rm -rf "${dir}"
+        echo "Removed ${dir}"
+        removed=$((removed + 1))
+      fi
+    done
+  fi
+fi
 
 if [[ "${removed}" == "0" ]]; then
   echo "Nothing to remove (Deckvox user services are not installed)."
 else
-  echo "Deckvox uninstalled. The repository venv (.venv) was left in place."
+  echo "Deckvox uninstalled."
 fi

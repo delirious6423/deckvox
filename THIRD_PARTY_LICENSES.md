@@ -1,14 +1,44 @@
-# Deckvox — Third-Party Models & Runtime Licenses
+# Deckvox — Third-Party Components & Licenses
 
-This project downloads third-party open-weight models and uses open-source runtime libraries.
-Model weights are **not** bundled in this repository and remain subject to their respective upstream licenses:
+Deckvox is licensed under the [Apache License 2.0](LICENSE). It vendors small
+header-only libraries and downloads third-party runtime/model assets. Model
+weights are **not** bundled in this repository or release archives and remain
+subject to their upstream licenses.
 
-| Component | Upstream Project | License |
-| :--- | :--- | :--- |
-| **sherpa-onnx** | [k2-fsa/sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) | Apache-2.0 |
-| **Qwen3-ASR-0.6B (INT8 ONNX)** | [Qwen / k2-fsa sherpa-onnx release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) | Apache-2.0 |
-| **Silero VAD (ONNX)** | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | MIT |
-| **Streaming Paraformer Bilingual zh-en (INT8 ONNX, optional)** | [FunASR / k2-fsa sherpa-onnx release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) | Apache-2.0 |
-| **Streaming Zipformer Bilingual zh-en (INT8 ONNX, optional)** | [k2-fsa / Icefall sherpa-onnx release](https://github.com/k2-fsa/sherpa-onnx/releases/tag/asr-models) | Apache-2.0 |
-| **opencc-python-reimplemented** | [yichen0831/opencc-python](https://github.com/yichen0831/opencc-python) | Apache-2.0 |
-| **FastAPI / Uvicorn / Pydantic / python-multipart / httpx / NumPy / SoundFile** | PyPI runtime dependencies | MIT / BSD-3-Clause / Apache-2.0 |
+| Component | Version / Pin | Upstream | License | Bundled in |
+| :--- | :--- | :--- | :--- | :--- |
+| **transcribe.cpp** | v0.6.0 (`transcribe-native-0.6.0-linux-x86_64-cpu-vulkan.tar.gz`) | [handy-computer/transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) | MIT (Copyright © 2026 The transcribe.cpp authors) | Public C API headers (`include/transcribe.h`, `include/transcribe/vad.h`); prebuilt `libtranscribe.so` fetched by `scripts/setup.sh` or included in release archives |
+| **ggml** | Vendored by transcribe.cpp v0.6.0 | [ggml-org/ggml](https://github.com/ggml-org/ggml) | MIT (Copyright © 2023-2026 The ggml authors) | Inside `libtranscribe.so` and transcribe.cpp source |
+| **miniz** | Vendored by transcribe.cpp v0.6.0 | [richgel999/miniz](https://github.com/richgel999/miniz) | MIT (Copyright © 2013-2014 RAD Game Tools and Valve Software; © 2010-2014 Rich Geldreich and Tenacious Software LLC) | Inside `libtranscribe.so` and transcribe.cpp source |
+| **Silero VAD** | v6.2 / `silero-vad-v6.2-F32.gguf` | [snakers4/silero-vad](https://github.com/snakers4/silero-vad) | MIT (Copyright © 2020-present Silero Team) | VAD model weights fetched by `scripts/setup.sh` (GGUF conversion by [handy-computer](https://huggingface.co/handy-computer/silero-vad-v6.2-gguf)) |
+| **Cohere Transcribe 2.0 Nano GGUF** | `cohere-transcribe-2.0-nano-Q6_K.gguf` (also Q8_0 / Q4_K_M) | [CohereLabs/cohere-transcribe-2.0-nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) / [handy-computer GGUF](https://huggingface.co/handy-computer/cohere-transcribe-2.0-nano-gguf) | Apache-2.0 | ASR model weights fetched by `scripts/setup.sh`, not bundled |
+| **nlohmann/json** | 3.11.3 | [nlohmann/json](https://github.com/nlohmann/json) | MIT (Copyright © 2013-2023 Niels Lohmann) | `third_party/json.hpp` |
+| **cpp-httplib** | 0.18.3 | [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) | MIT (Copyright © 2024 Yuji Hirose) | `third_party/httplib.h` |
+| **toml++** | 3.4.0 | [marzer/tomlplusplus](https://github.com/marzer/tomlplusplus) | MIT (Copyright © Mark Gillard) | `third_party/toml.hpp` |
+
+## License texts
+
+Authoritative texts for the vendored libraries are included under
+[`third_party/licenses/`](third_party/licenses/):
+
+- `nlohmann-json-MIT.txt`
+- `cpp-httplib-MIT.txt`
+- `tomlplusplus-MIT.txt`
+- `transcribe.cpp-MIT.txt`
+- `ggml-MIT.txt`
+- `miniz-MIT.txt`
+- `silero-vad-MIT.txt`
+
+The transcribe.cpp runtime archive distributed through GitHub Releases may also
+contain its own `LICENSE`/`NOTICE` files; keep those alongside any redistributed
+runtime library. The Cohere model weights carry the upstream Apache-2.0 model
+license and model-card terms; see the upstream links above before redistributing
+weights.
+
+## System tools (not bundled)
+
+Deckvox invokes system-provided tools when present rather than linking or
+redistributing them: PipeWire (`pw-record`, `pw-play`), `ffmpeg`, clipboard
+helpers (`wl-copy`/`wl-paste`, `dbus-send`, `qdbus`/`qdbus6`, `xclip`, `xsel`),
+Wayland/Cairo/Pango system libraries (loaded dynamically by the HUD), and
+desktop/notification helpers (`notify-send`). Each remains under its own license.

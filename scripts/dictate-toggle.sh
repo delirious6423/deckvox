@@ -15,19 +15,10 @@ pid_is_daemon() {
   local -a args=()
   mapfile -d '' -t args < "/proc/${pid}/cmdline"
   [[ "${#args[@]}" -gt 0 ]] || return 1
-  # Structural match: argv[0] is the daemon/console script (direct/shebang launch), or
-  # argv[0] is a Python interpreter and argv[1] is the daemon script. A process merely
-  # *mentioning* the filename in its arguments (editor, grep, tail) must never be
-  # signalled — hence the interpreter check on argv[0].
+  # Structural match on the native executable path in argv[0]. A process merely
+  # *mentioning* the daemon name in arguments (editor, grep, tail) is never signalled.
   local base0="${args[0]##*/}"
-  if [[ "${args[0]}" != *" "* && ( "${base0}" == "deckvox-daemon" || "${base0}" == "dictation_daemon.py" ) ]]; then
-    return 0
-  fi
-  local base1=""
-  if [[ "${#args[@]}" -ge 2 ]]; then
-    base1="${args[1]##*/}"
-  fi
-  [[ "${base0}" =~ ^python([0-9.]*)$ && "${base1}" == "dictation_daemon.py" ]]
+  [[ "${args[0]}" != *" "* && "${base0}" == "deckvox-daemon" ]]
 }
 
 if [[ -f "${PID_FILE}" ]]; then

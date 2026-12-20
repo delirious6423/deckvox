@@ -1,5 +1,6 @@
-.venv/
+build/
 models/
+.venv/
 __pycache__/
 *.pyc
 *.wav
@@ -7,9 +8,4 @@ __pycache__/
 *.log
 *.pid
 .env
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-dist/
-build/
-*.egg-info/
+.zig-cache/
