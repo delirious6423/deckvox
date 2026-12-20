@@ -11,7 +11,7 @@ The ASR and VAD engines use **[transcribe.cpp](https://github.com/handy-computer
 - **Default model Cohere Transcribe 2.0 Nano Q6_K:** select `Q8_0` or `Q4_K_M` with `VOICE_ASR_MODEL` during setup and `[server] asr_model` / `VOICE_ASR_MODEL` at runtime.
 - **Native Wayland HUD only:** fixed `960×224` ARGB LayerShell overlay with Cairo/Pango text, live 4-bar RMS meter, muted-mic warning, and thumb-friendly `↻ Paste` / `✕ Clear` pills. If Wayland is unavailable it logs a warning and uses desktop notifications instead; there is no QML fallback.
 - **Personalized voice profile (optional speaker gate):** enroll your voice once (from microphone or WAV) and the daemon compares each speech segment's CAM++ speaker embedding against your profile before ASR, dropping background voices/noise that don't match. The speaker model/runtime is lazily loaded only when a profile exists.
-- **Native Chinese conversion (Taiwan Traditional):** bundled OpenCC dictionaries convert ASR output from Simplified to Traditional Chinese with Taiwan phrases (`chinese_variant = "s2twp"`), plus `s2t`, `s2tw`, `s2hk`, and `t2s`, with no Python/OpenCC runtime.
+- **Native Chinese conversion (Taiwan Traditional):** bundled OpenCC dictionaries convert ASR output from Simplified to Traditional Chinese with Taiwan phrases (e.g. `chinese_variant = "s2twp"`; default `"none"`), plus `s2t`, `s2tw`, `s2hk`, and `t2s`, with no Python/OpenCC runtime.
 - **Steam Deck hardware controls:** `L4` default trigger (`hybrid` tap-to-latch / hold-to-talk modes), `R4` context-sensitive cancel/clear, optional preload button, HID trackpad haptics (`0x8F`), and hardware button diagnostics.
 - **Dictation features:** Silero VAD segmentation, adaptive segment coalescing/stitching, window-aware terminal paste (`Ctrl+Shift+V` in terminals vs `Ctrl+V` elsewhere via `kdotool`/KDE D-Bus/X11 `libX11`), binary-safe clipboard snapshot/restore (`image/png` etc. up to 8 MB), 10-item runtime history, bilingual English/Chinese voice commands and spoken punctuation, and deterministic `[vocabulary]` aliases.
 - **Hardened local server:** OpenAI-compatible API, OpenAI error envelope, Host/Origin guards, optional Bearer token (`VOICE_API_TOKEN`, required for non-loopback binds), compressed-upload and decoded-duration caps, `ffmpeg` timeout, and serialized `transcribe.cpp` inference.
@@ -241,7 +241,7 @@ Profile enrollment/test commands load the speaker runtime library and model from
 - `POST /v1/audio/transcriptions` — multipart audio upload (`file`, `response_format=json|text|verbose_json`, `language`)
 - `POST /v1/audio/transcriptions/pcm16` — raw 16 kHz mono s16le PCM (`?language=&response_format=`)
 
-Errors use the OpenAI envelope (`{"error": {"message", "type", "code"}}`). Requests are guarded by Host/Origin checks, a compressed body cap (`max_upload_mb`, default 25 MB), decoded duration cap (`max_audio_seconds`, default 1800 s), a bounded response cap, and `ffmpeg` timeout. If `api_token` / `VOICE_API_TOKEN` is set, endpoints except `/health` require `Authorization: Bearer <token>` (the CLI and daemon send it automatically); binding a non-loopback `host` without a token is refused at startup. `transcribe.cpp` compute is serialized.
+Errors use the OpenAI envelope (`{"error": {"message", "type", "code"}}`). Requests are guarded by Host/Origin checks, a compressed body cap (`max_upload_mb`, default 25 MB), decoded duration cap (`max_audio_seconds`, default 1800 s), a bounded response cap, and `ffmpeg` timeout. If `api_token` / `VOICE_API_TOKEN` is set, **all** endpoints (including `/health`) require `Authorization: Bearer <token>`; the CLI (reading `VOICE_API_TOKEN` or `[server].api_token` from `config.toml`) and daemon send it automatically. Binding a non-loopback `host` without a token is refused at startup. `transcribe.cpp` compute is serialized.
 
 ## CLI & Diagnostics
 Use `./bin/deckvox` (or `bin/deckvox` inside an unpacked release):
@@ -305,6 +305,7 @@ bash scripts/setup.sh
 # Regenerate systemd units for bin/deckvox-server and bin/deckvox-daemon
 bash scripts/install-user-service.sh
 systemctl --user daemon-reload
+systemctl --user enable --now deckvox-server.service deckvox-daemon.service
 systemctl --user restart deckvox-server.service deckvox-daemon.service
 ```
 
@@ -312,7 +313,7 @@ Legacy Python files are removed by the repository update; an old untracked `.ven
 
 To remove Deckvox, run `bash scripts/uninstall.sh` (add `--purge-models` to delete downloaded ASR/VAD/speaker model weights, `--purge-config` to delete `config.toml` and `voice_profile.json`, and `--purge-binaries` to remove `bin/` and `lib/` for non-source release installs).
 
-> **Migration (Game Mode change):** existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`, and `systemctl --user restart deckvox-server.service deckvox-daemon.service`. Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
+> **Migration (Game Mode change):** `install-user-service.sh` removes stale `default.target.wants` symlinks automatically. Existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`, and `systemctl --user restart deckvox-server.service deckvox-daemon.service`. Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
 
 See [CHANGELOG.md](CHANGELOG.md) for release notes.
 

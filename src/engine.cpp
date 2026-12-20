@@ -7,6 +7,9 @@
 #include <dlfcn.h>
 
 #include <algorithm>
+#include <climits>
+#include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <fstream>
 #include <mutex>
@@ -107,20 +110,28 @@ fs::path resolve_models_dir(const ConfigTable& dictation_cfg, const ConfigTable&
 fs::path resolve_asr_model_path(const ConfigTable& dictation_cfg, const ConfigTable& server_cfg) {
     fs::path models_dir = resolve_models_dir(dictation_cfg, server_cfg);
     std::string raw;
-    if (auto ev = env_value("VOICE_ASR_MODEL")) raw = trim(*ev);
-    if (raw.empty()) raw = table_string(server_cfg, "asr_model", kDefaultAsrModelFile);
-    raw = normalize_asr_model_name(raw);
+    if (auto ev = env_value("VOICE_ASR_MODEL")) {
+        std::string v = trim(*ev);
+        raw = v.empty() ? std::string(kDefaultAsrModelFile) : v;
+    } else {
+        raw = table_string(server_cfg, "asr_model", kDefaultAsrModelFile);
+    }
+    raw = expand_user(normalize_asr_model_name(raw));
     fs::path p(raw);
     if (p.is_absolute()) return p;
     // If a directory was configured (legacy compatibility), look for the default
     // GGUF inside it; otherwise treat the value as a model filename.
     fs::path under = models_dir / p;
     std::error_code ec;
-    if (fs::is_directory(under, ec)) {
+    if (fs::is_directory(under, ec) && !ec) {
         fs::path candidate = under / kDefaultAsrModelFile;
-        if (fs::exists(candidate, ec)) return candidate;
+        if (fs::exists(candidate, ec) && !ec) return candidate;
+        ec.clear();
         for (const auto& entry : fs::directory_iterator(under, ec)) {
-            if (entry.is_regular_file() && lower(entry.path().extension().string()) == ".gguf")
+            if (ec) break;
+            std::error_code rec;
+            if (entry.is_regular_file(rec) && !rec &&
+                lower(entry.path().extension().string()) == ".gguf")
                 return entry.path();
         }
     }
@@ -130,12 +141,13 @@ fs::path resolve_asr_model_path(const ConfigTable& dictation_cfg, const ConfigTa
 fs::path resolve_vad_model_path(const ConfigTable& dictation_cfg, const ConfigTable& server_cfg) {
     fs::path models_dir = resolve_models_dir(dictation_cfg, server_cfg);
     std::string raw;
-    if (auto ev = env_value("DICTATION_VAD_MODEL")) raw = trim(*ev);
-    if (raw.empty()) {
-        auto it = dictation_cfg.find("vad_model");
-        if (it != dictation_cfg.end() && it->second.is_string()) raw = trim(it->second.s);
+    if (auto ev = env_value("DICTATION_VAD_MODEL")) {
+        std::string v = trim(*ev);
+        raw = v.empty() ? std::string(kDefaultVadModelFile) : v;
+    } else {
+        raw = table_string(dictation_cfg, "vad_model", kDefaultVadModelFile);
     }
-    if (raw.empty()) raw = kDefaultVadModelFile;
+    raw = expand_user(raw);
     fs::path p(raw);
     if (p.is_absolute()) return p;
     return models_dir / p;
@@ -144,12 +156,13 @@ fs::path resolve_vad_model_path(const ConfigTable& dictation_cfg, const ConfigTa
 fs::path resolve_speaker_model_path(const ConfigTable& dictation_cfg, const ConfigTable& server_cfg) {
     fs::path models_dir = resolve_models_dir(dictation_cfg, server_cfg);
     std::string raw;
-    if (auto ev = env_value("DICTATION_SPEAKER_MODEL")) raw = trim(*ev);
-    if (raw.empty()) {
-        auto it = dictation_cfg.find("speaker_model");
-        if (it != dictation_cfg.end() && it->second.is_string()) raw = trim(it->second.s);
+    if (auto ev = env_value("DICTATION_SPEAKER_MODEL")) {
+        std::string v = trim(*ev);
+        raw = v.empty() ? std::string(kDefaultSpeakerModelFile) : v;
+    } else {
+        raw = table_string(dictation_cfg, "speaker_model", kDefaultSpeakerModelFile);
     }
-    if (raw.empty()) raw = kDefaultSpeakerModelFile;
+    raw = expand_user(raw);
     fs::path p(raw);
     if (p.is_absolute()) return p;
     return models_dir / p;
@@ -212,6 +225,7 @@ std::string clean_asr_text(const std::string& raw) {
 struct Engine::Api {
     void* handle = nullptr;
     const char* (*version)() = nullptr;
+    size_t (*abi_struct_size)(transcribe_abi_struct) = nullptr;
     void (*log_set)(transcribe_log_callback, void*) = nullptr;
     const char* (*status_string)(int) = nullptr;
     void (*model_load_params_init)(transcribe_model_load_params*) = nullptr;
@@ -313,6 +327,7 @@ bool Engine::ensure_library(std::string* error) {
                 good &= load_sym(h, "transcribe_run", &a.run, true, &sym_err);
                 good &= load_sym(h, "transcribe_full_text", &a.full_text, true, &sym_err);
                 load_sym(h, "transcribe_version", &a.version, false, &sym_err);
+                load_sym(h, "transcribe_abi_struct_size", &a.abi_struct_size, false, &sym_err);
                 load_sym(h, "transcribe_model_backend", &a.model_backend, false, &sym_err);
                 load_sym(h, "transcribe_model_arch_string", &a.model_arch_string, false, &sym_err);
                 load_sym(h, "transcribe_detected_language", &a.detected_language, false, &sym_err);
@@ -339,9 +354,44 @@ bool Engine::ensure_library(std::string* error) {
                     dlclose(h);
                     a.handle = nullptr;
                 } else {
-                    if (a.log_set) a.log_set(&log_bridge, nullptr);
-                    s.path = found->string();
-                    s.ok = true;
+                    std::string abi_err;
+                    if (a.version) {
+                        const char* ver = a.version();
+                        int maj = -1, min = -1;
+                        if (!ver || std::sscanf(ver, "%d.%d", &maj, &min) != 2 ||
+                            maj != TRANSCRIBE_VERSION_MAJOR || min != TRANSCRIBE_VERSION_MINOR) {
+                            abi_err = std::string("incompatible transcribe.cpp version '") +
+                                      (ver ? ver : "null") + "' (expected " +
+                                      std::to_string(TRANSCRIBE_VERSION_MAJOR) + "." +
+                                      std::to_string(TRANSCRIBE_VERSION_MINOR) + ".x)";
+                        }
+                    }
+                    if (abi_err.empty() && a.abi_struct_size) {
+                        auto check_sz = [&](transcribe_abi_struct which, size_t expected, const char* name) {
+                            size_t got = a.abi_struct_size(which);
+                            if (got != 0 && got != expected && abi_err.empty()) {
+                                abi_err = std::string("ABI mismatch for ") + name + " (library=" +
+                                          std::to_string(got) + ", header=" + std::to_string(expected) + ")";
+                            }
+                        };
+                        check_sz(TRANSCRIBE_ABI_MODEL_LOAD_PARAMS, sizeof(transcribe_model_load_params),
+                                 "transcribe_model_load_params");
+                        check_sz(TRANSCRIBE_ABI_SESSION_PARAMS, sizeof(transcribe_session_params),
+                                 "transcribe_session_params");
+                        check_sz(TRANSCRIBE_ABI_RUN_PARAMS, sizeof(transcribe_run_params),
+                                 "transcribe_run_params");
+                        check_sz(TRANSCRIBE_ABI_BACKEND_INIT_PARAMS, sizeof(transcribe_backend_init_params),
+                                 "transcribe_backend_init_params");
+                    }
+                    if (!abi_err.empty()) {
+                        s.error = "transcribe.cpp ABI check failed: " + abi_err;
+                        dlclose(h);
+                        a.handle = nullptr;
+                    } else {
+                        if (a.log_set) a.log_set(&log_bridge, nullptr);
+                        s.path = found->string();
+                        s.ok = true;
+                    }
                 }
             }
         }
@@ -380,6 +430,41 @@ Engine::Engine(std::string model_path, int threads, std::string language, std::s
       transcript_style_(std::move(transcript_style)) {}
 
 Engine::~Engine() { unload(); }
+
+void Engine::set_model_path(std::string path) {
+    std::lock_guard<std::mutex> lock(mu_);
+    model_path_ = std::move(path);
+}
+
+std::string Engine::model_path() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return model_path_;
+}
+
+bool Engine::library_available() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return lib_ != nullptr;
+}
+
+std::string Engine::library_path() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return lib_path_;
+}
+
+std::string Engine::library_error() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return lib_error_;
+}
+
+double Engine::last_load_seconds() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return last_load_seconds_;
+}
+
+std::string Engine::backend_name() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    return backend_;
+}
 
 bool Engine::loaded() const {
     std::lock_guard<std::mutex> lock(mu_);
@@ -488,10 +573,16 @@ bool Engine::transcribe(const std::vector<float>& samples, const std::string& la
     int n = static_cast<int>(std::min<size_t>(samples.size(), static_cast<size_t>(INT32_MAX)));
     st = api_->run(sess, samples.data(), n, &rp);
     double elapsed = monotonic_seconds() - t0;
-    std::string result = api_->full_text ? api_->full_text(sess) : "";
+    const char* raw_text = api_->full_text ? api_->full_text(sess) : nullptr;
+    std::string result = raw_text ? raw_text : "";
     api_->session_free(sess);
-    if (st != TRANSCRIBE_OK && st != TRANSCRIBE_ERR_OUTPUT_TRUNCATED &&
-        st != TRANSCRIBE_ERR_OUTPUT_REPETITION) {
+    if (st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED || st == TRANSCRIBE_ERR_OUTPUT_REPETITION) {
+        std::string desc = api_->status_string
+                               ? api_->status_string(static_cast<int>(st))
+                               : (st == TRANSCRIBE_ERR_OUTPUT_TRUNCATED ? "output truncated"
+                                                                        : "output repetition");
+        log_warn("ASR decode returned partial output: " + desc);
+    } else if (st != TRANSCRIBE_OK) {
         std::string desc = api_->status_string ? api_->status_string(static_cast<int>(st)) : "decode error";
         if (error) *error = std::string("ASR decode failed: ") + desc;
         return false;
@@ -521,11 +612,39 @@ bool VadEngine::load(const std::string& model_path, std::string* error) {
     if (impl_->model) return true;
     Engine tmp;
     if (!tmp.ensure_library(error)) return false;
-    impl_->api = shared_lib().api.handle ? &shared_lib().api : nullptr;
+    {
+        SharedLib& s = shared_lib();
+        std::lock_guard<std::mutex> slock(s.mu);
+        impl_->api = s.api.handle ? &s.api : nullptr;
+    }
     if (!impl_->api || !impl_->api->vad_session_init || !impl_->api->vad_get_info ||
-        !impl_->api->vad_run || !impl_->api->vad_session_free) {
-        if (error) *error = "transcribe.cpp library does not expose the VAD C API";
+        !impl_->api->vad_run || !impl_->api->vad_session_free ||
+        !impl_->api->vad_get_result || !impl_->api->vad_session_params_init ||
+        !impl_->api->vad_params_init || !impl_->api->vad_result_init ||
+        !impl_->api->vad_segment_init) {
+        if (error) *error = "transcribe.cpp library does not expose the required VAD C API";
         return false;
+    }
+    if (impl_->api->abi_struct_size) {
+        auto check_sz = [&](transcribe_abi_struct which, size_t expected, const char* name) -> bool {
+            size_t got = impl_->api->abi_struct_size(which);
+            if (got != 0 && got != expected) {
+                if (error) {
+                    *error = std::string("VAD ABI mismatch for ") + name + " (library=" +
+                             std::to_string(got) + ", header=" + std::to_string(expected) + ")";
+                }
+                return false;
+            }
+            return true;
+        };
+        if (!check_sz(TRANSCRIBE_ABI_VAD_INFO, sizeof(transcribe_vad_info), "transcribe_vad_info") ||
+            !check_sz(TRANSCRIBE_ABI_VAD_SESSION_PARAMS, sizeof(transcribe_vad_session_params),
+                      "transcribe_vad_session_params") ||
+            !check_sz(TRANSCRIBE_ABI_VAD_PARAMS, sizeof(transcribe_vad_params), "transcribe_vad_params") ||
+            !check_sz(TRANSCRIBE_ABI_VAD_RESULT, sizeof(transcribe_vad_result), "transcribe_vad_result") ||
+            !check_sz(TRANSCRIBE_ABI_VAD_SEGMENT, sizeof(transcribe_vad_segment), "transcribe_vad_segment")) {
+            return false;
+        }
     }
     std::error_code ec;
     if (!fs::is_regular_file(model_path, ec)) {
@@ -578,10 +697,16 @@ void VadEngine::unload() {
 }
 
 bool VadEngine::loaded() const {
-    return impl_ && impl_->model && impl_->session;
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->model && impl_->session;
 }
 
-int VadEngine::frame_samples() const { return impl_ ? impl_->frame_samples : 512; }
+int VadEngine::frame_samples() const {
+    if (!impl_) return 512;
+    std::lock_guard<std::mutex> lock(impl_->mu);
+    return impl_->frame_samples;
+}
 
 bool VadEngine::run(const std::vector<float>& samples, double threshold, double min_silence_sec,
                     double min_speech_sec, double pad_sec, double max_speech_sec,
@@ -593,13 +718,19 @@ bool VadEngine::run(const std::vector<float>& samples, double threshold, double 
     }
     if (out) out->clear();
     if (samples.empty()) return true;
+    auto sec_to_ms = [](double sec) -> int32_t {
+        if (!std::isfinite(sec) || sec <= 0.0) return 0;
+        double ms = sec * 1000.0;
+        if (!std::isfinite(ms) || ms >= static_cast<double>(INT32_MAX)) return INT32_MAX;
+        return static_cast<int32_t>(ms);
+    };
     transcribe_vad_params p{};
     if (impl_->api->vad_params_init) impl_->api->vad_params_init(&p);
     p.threshold = threshold;
-    p.min_silence_ms = static_cast<int32_t>(std::max(0.0, min_silence_sec * 1000.0));
-    p.min_speech_ms = static_cast<int32_t>(std::max(0.0, min_speech_sec * 1000.0));
-    p.speech_pad_ms = static_cast<int32_t>(std::max(0.0, pad_sec * 1000.0));
-    p.max_speech_ms = static_cast<int32_t>(std::max(0.0, max_speech_sec * 1000.0));
+    p.min_silence_ms = sec_to_ms(min_silence_sec);
+    p.min_speech_ms = sec_to_ms(min_speech_sec);
+    p.speech_pad_ms = sec_to_ms(pad_sec);
+    p.max_speech_ms = sec_to_ms(max_speech_sec);
     int n = static_cast<int>(std::min<size_t>(samples.size(), static_cast<size_t>(INT32_MAX)));
     transcribe_status st = impl_->api->vad_run(impl_->session, samples.data(), n, &p);
     if (st != TRANSCRIBE_OK) {
@@ -609,7 +740,12 @@ bool VadEngine::run(const std::vector<float>& samples, double threshold, double 
     }
     transcribe_vad_result res{};
     if (impl_->api->vad_result_init) impl_->api->vad_result_init(&res);
-    if (impl_->api->vad_get_result(impl_->session, &res) != TRANSCRIBE_OK) return true;
+    transcribe_status rst = impl_->api->vad_get_result(impl_->session, &res);
+    if (rst != TRANSCRIBE_OK) {
+        std::string desc = impl_->api->status_string ? impl_->api->status_string(static_cast<int>(rst)) : "VAD result error";
+        if (error) *error = desc;
+        return false;
+    }
     for (int i = 0; i < res.n_segments; ++i) {
         transcribe_vad_segment seg{};
         if (impl_->api->vad_segment_init) impl_->api->vad_segment_init(&seg);
@@ -642,7 +778,12 @@ bool VadEngine::feed(const float* samples, int n_samples, std::vector<float>* pr
     }
     transcribe_vad_result res{};
     if (impl_->api->vad_result_init) impl_->api->vad_result_init(&res);
-    if (impl_->api->vad_get_result(impl_->session, &res) != TRANSCRIBE_OK) return true;
+    transcribe_status rst = impl_->api->vad_get_result(impl_->session, &res);
+    if (rst != TRANSCRIBE_OK) {
+        std::string desc = impl_->api->status_string ? impl_->api->status_string(static_cast<int>(rst)) : "VAD result error";
+        if (error) *error = desc;
+        return false;
+    }
     const float* p = impl_->api->vad_probs ? impl_->api->vad_probs(impl_->session) : nullptr;
     if (p && res.n_probs > 0 && probs) probs->insert(probs->end(), p, p + res.n_probs);
     return true;
@@ -662,7 +803,12 @@ bool VadEngine::flush(std::vector<float>* probs, std::string* error) {
     }
     transcribe_vad_result res{};
     if (impl_->api->vad_result_init) impl_->api->vad_result_init(&res);
-    if (impl_->api->vad_get_result(impl_->session, &res) != TRANSCRIBE_OK) return true;
+    transcribe_status rst = impl_->api->vad_get_result(impl_->session, &res);
+    if (rst != TRANSCRIBE_OK) {
+        std::string desc = impl_->api->status_string ? impl_->api->status_string(static_cast<int>(rst)) : "VAD result error";
+        if (error) *error = desc;
+        return false;
+    }
     const float* p = impl_->api->vad_probs ? impl_->api->vad_probs(impl_->session) : nullptr;
     if (p && res.n_probs > 0 && probs) probs->insert(probs->end(), p, p + res.n_probs);
     return true;

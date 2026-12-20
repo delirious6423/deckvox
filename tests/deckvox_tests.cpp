@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unistd.h>
@@ -123,6 +124,7 @@ void test_commands() {
     check(!parse_voice_command("I need more space.", nullptr), "prose space");
     check(!parse_voice_command("最上面。", nullptr), "prose top");
     check(!parse_voice_command("up one", nullptr), "up one");
+    check(!parse_voice_command("backspace三", nullptr), "backspace followed by CJK rejected");
 
     auto punct = [](const std::string& s) { return apply_spoken_punctuation(s); };
     check_eq(punct("Question mark."), "?", "punct question");
@@ -188,9 +190,25 @@ void test_common() {
     check(!is_cjk_char_at_end("你abc"), "not cjk at end");
     check_eq(map_language_to_code("Chinese"), "zh", "lang zh");
     check_eq(map_language_to_code("en-US"), "en", "lang en");
-    check(is_loopback_host("127.0.0.1") && is_loopback_host("::1") && is_loopback_host("localhost"),
+    check(is_loopback_host("127.0.0.1") && is_loopback_host("127.0.0.2") &&
+              is_loopback_host("::1") && is_loopback_host("[::1]") &&
+              is_loopback_host("localhost"),
           "loopback");
-    check(!is_loopback_host("0.0.0.0") && !is_loopback_host("192.168.1.4"), "non-loopback");
+    check(!is_loopback_host("0.0.0.0") && !is_loopback_host("192.168.1.4") &&
+              !is_loopback_host("127.evil.com") &&
+              !is_loopback_host("127.0.0.1.attacker.com") &&
+              !is_loopback_host("127.999.999.999"),
+          "non-loopback");
+    check_eq(expand_user("~//foo"), (home_dir() / "foo").string(), "expand_user strips extra slashes");
+    {
+        // Reject overlong 2-byte '/', UTF-16 surrogate U+D800, and > U+10FFFF.
+        auto overlong = utf8_codepoints(std::string("\xC0\xAF", 2));
+        check(!overlong.empty() && overlong[0] == 0xFFFD, "utf8 rejects overlong");
+        auto surrogate = utf8_codepoints(std::string("\xED\xA0\x80", 3));
+        check(!surrogate.empty() && surrogate[0] == 0xFFFD, "utf8 rejects surrogate");
+        auto above_max = utf8_codepoints(std::string("\xF4\x90\x80\x80", 4));
+        check(!above_max.empty() && above_max[0] == 0xFFFD, "utf8 rejects > U+10FFFF");
+    }
     check_eq(strip_brackets("[::1]"), "::1", "strip brackets");
     check_eq(run_command({"true"}), 0, "run_command true");
     check(run_command({"false"}) != 0, "run_command false status");
@@ -240,11 +258,32 @@ void test_config() {
         };
         check(has_error("server", "port"), "error port");
         check(has_error("server", "num_threads"), "error num_threads");
+        check(has_error("server", "lazy_load"), "error lazy_load");
         check(has_error("dictation", "mode"), "error mode");
         check(has_error("dictation", "vad_threshold"), "error vad_threshold");
         check(has_error("dictation", "preroll_frames"), "error preroll_frames");
         check(has_error("dictation", "hud_position"), "error hud_position");
         check(has_error("vocabulary", "ok"), "error vocabulary value");
+    }
+    // Extreme / negative numeric bounds (must not trigger signed overflow UB).
+    {
+        auto parsed = parse_toml_string(
+            "[server]\nport=1e30\nmax_upload_mb=-1\nmax_audio_seconds=100000\n");
+        auto issues = validate_config_data(parsed.data);
+        auto has_error = [&](const std::string& sec, const std::string& key) {
+            for (const auto& i : issues)
+                if (i.level == "error" && i.section == sec && i.key == key) return true;
+            return false;
+        };
+        check(has_error("server", "port"), "error port 1e30");
+        check(has_error("server", "max_upload_mb"), "error max_upload_mb -1");
+        check(has_error("server", "max_audio_seconds"), "error max_audio_seconds huge");
+        auto parsed2 = parse_toml_string("[server]\nmax_upload_mb=2000\n");
+        auto issues2 = validate_config_data(parsed2.data);
+        bool upload_hi = false;
+        for (const auto& i : issues2)
+            if (i.level == "error" && i.section == "server" && i.key == "max_upload_mb") upload_hi = true;
+        check(upload_hi, "error max_upload_mb huge");
     }
     // Config file invalid TOML / missing file.
     {
@@ -306,14 +345,14 @@ void test_config() {
         setenv("DECKVOX_TEST_NUM", "0", 1);
         check_eq(cfg_bool(cfg, "DECKVOX_TEST_NUM", "n", true), false, "cfg_bool env false");
         setenv("DECKVOX_TEST_NUM", "", 1);
-        check_eq(cfg_bool(cfg, "DECKVOX_TEST_NUM", "n", true), false, "cfg_bool env empty");
+        check_eq(cfg_bool(cfg, "DECKVOX_TEST_NUM", "n", true), true, "cfg_bool env empty");
         unsetenv("DECKVOX_TEST_NUM");
     }
     // Section lookup ignores non-tables.
     {
         auto parsed = parse_toml_string("server = 3\n[dictation]\nmode=\"hold\"\n");
         check(section_dict(parsed.data, "server")->empty(), "non-table section ignored");
-        check(section_dict(parsed.data, "dictation") != nullptr, "table section found");
+        check(!section_dict(parsed.data, "dictation")->empty(), "table section found");
     }
     // Version consistency.
     check(!version_string().empty() && version_string() == std::string(kVersion), "version string");
@@ -427,6 +466,8 @@ void test_daemon_helpers() {
                  "chinese preserves ASCII");
         check_eq(convert_chinese_variant("测试", "none"), "测试", "chinese none unchanged");
         check_eq(convert_chinese_variant("测试", "bogus"), "测试", "chinese unknown unchanged");
+        check_eq(convert_chinese_variant("一出戏一发千钧一周年一周天", "s2t"),
+                 "一齣戲一髮千鈞一週年一周天", "chinese s2t disambiguating phrases");
     }
     // Speaker profile normalization/similarity and JSON roundtrip.
     {
@@ -437,6 +478,24 @@ void test_daemon_helpers() {
               "speaker cosine identical");
         check(std::fabs(cosine_similarity({1.0f, 0.0f}, {0.0f, 1.0f})) < 1e-6f,
               "speaker cosine orthogonal");
+        {
+            const float nan_v = std::numeric_limits<float>::quiet_NaN();
+            const float inf_v = std::numeric_limits<float>::infinity();
+            auto z = normalize_embedding({0.0f, 0.0f});
+            check(z.size() == 2 && z[0] == 0.0f && z[1] == 0.0f, "speaker normalize zero");
+            auto nn = normalize_embedding({nan_v, 1.0f});
+            check(nn.size() == 2 && std::isfinite(nn[0]) && std::isfinite(nn[1]),
+                  "speaker normalize nan finite");
+            auto ni = normalize_embedding({inf_v, 1.0f});
+            check(ni.size() == 2 && std::isfinite(ni[0]) && std::isfinite(ni[1]),
+                  "speaker normalize inf finite");
+            check(cosine_similarity({0.0f, 0.0f}, {1.0f, 0.0f}) == 0.0f,
+                  "speaker cosine zero");
+            check(cosine_similarity({nan_v, 1.0f}, {1.0f, 0.0f}) == 0.0f,
+                  "speaker cosine nan");
+            check(cosine_similarity({inf_v, 0.0f}, {1.0f, 0.0f}) == 0.0f,
+                  "speaker cosine inf");
+        }
         fs::path tmp = fs::temp_directory_path() / ("deckvox_voice_" + std::to_string(::getpid()));
         fs::create_directories(tmp);
         SpeakerProfile p;
@@ -522,11 +581,59 @@ void test_daemon_helpers() {
         fs::path bad = tmp / "bad.wav";
         write_file_private(bad, "not a wav");
         check(!read_wav_mono_16k(bad, &readback, &err), "wav rejects invalid file");
+        // Malformed chunk_len = 0xFFFFFFFF must fail cleanly without overflow/loop.
+        {
+            std::string raw("RIFF\x34\x00\x00\x00WAVEJUNK\xFF\xFF\xFF\xFF\x00\x00\x00\x00"
+                            "fmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3E\x00\x00"
+                            "\x00\x7D\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00"
+                            "\x00\x00\x00\x00",
+                            60);
+            fs::path huge_chunk = tmp / "huge_chunk.wav";
+            write_file_private(huge_chunk, raw);
+            check(!read_wav_mono_16k(huge_chunk, &readback, &err), "wav rejects 0xFFFFFFFF chunk");
+        }
+        // Valid WAV with 'data' chunk appearing before 'fmt ' chunk.
+        {
+            std::string raw;
+            auto put16 = [&](uint16_t v) {
+                raw.push_back(static_cast<char>(v & 0xFF));
+                raw.push_back(static_cast<char>((v >> 8) & 0xFF));
+            };
+            auto put32 = [&](uint32_t v) {
+                raw.push_back(static_cast<char>(v & 0xFF));
+                raw.push_back(static_cast<char>((v >> 8) & 0xFF));
+                raw.push_back(static_cast<char>((v >> 16) & 0xFF));
+                raw.push_back(static_cast<char>((v >> 24) & 0xFF));
+            };
+            raw += "RIFF";
+            put32(4 + 8 + 4 + 8 + 16);
+            raw += "WAVE";
+            raw += "data";
+            put32(4);
+            put16(0);
+            put16(16384);
+            raw += "fmt ";
+            put32(16);
+            put16(1);      // PCM
+            put16(1);      // mono
+            put32(16000);  // sample rate
+            put32(32000);  // byte rate
+            put16(2);      // block align
+            put16(16);     // bits per sample
+            fs::path reordered = tmp / "data_before_fmt.wav";
+            write_file_private(reordered, raw);
+            check(read_wav_mono_16k(reordered, &readback, &err), "wav data before fmt");
+            check_eq(readback.size(), static_cast<size_t>(2), "wav data before fmt size");
+            if (readback.size() == 2) {
+                check(std::fabs(readback[1] - 0.5f) < 0.001f, "wav data before fmt sample");
+            }
+        }
         fs::remove_all(tmp);
     }
     // Daemon config loading and CLI override semantics.
     {
         std::string old_cfg = env_or("DECKVOX_CONFIG", "");
+        std::optional<std::string> old_token = env_value("VOICE_API_TOKEN");
         fs::path tmp = fs::temp_directory_path() / ("deckvox_cfg_" + std::to_string(::getpid()));
         fs::create_directories(tmp);
         fs::path cfg_file = tmp / "config.toml";
@@ -537,6 +644,7 @@ void test_daemon_helpers() {
                            "vad_threshold=0.6\n"
                            "[vocabulary]\n\"deck vox\" = \"Deckvox\"\n");
         setenv("DECKVOX_CONFIG", cfg_file.c_str(), 1);
+        unsetenv("VOICE_API_TOKEN");
         unsetenv("DICTATION_BUTTON");
         unsetenv("DICTATION_MODE");
         unsetenv("DICTATION_WARM_MIC");
@@ -561,6 +669,8 @@ void test_daemon_helpers() {
         fs::remove_all(tmp);
         if (old_cfg.empty()) unsetenv("DECKVOX_CONFIG");
         else setenv("DECKVOX_CONFIG", old_cfg.c_str(), 1);
+        if (old_token) setenv("VOICE_API_TOKEN", old_token->c_str(), 1);
+        else unsetenv("VOICE_API_TOKEN");
     }
 }
 

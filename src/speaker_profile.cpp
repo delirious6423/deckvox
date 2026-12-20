@@ -78,13 +78,39 @@ fs::path default_speaker_profile_path() {
     return config_path().parent_path() / "voice_profile.json";
 }
 
-std::vector<float> normalize_embedding(std::vector<float> v) {
-    double norm = 0.0;
-    for (float x : v) norm += static_cast<double>(x) * static_cast<double>(x);
-    norm = std::sqrt(norm);
-    if (norm > 1e-12) {
-        for (float& x : v) x = static_cast<float>(static_cast<double>(x) / norm);
+bool has_finite_nonzero_norm(const std::vector<float>& v) {
+    if (v.empty()) return false;
+    double norm_sq = 0.0;
+    for (float x : v) {
+        if (!std::isfinite(x)) return false;
+        double d = static_cast<double>(x);
+        norm_sq += d * d;
     }
+    if (!std::isfinite(norm_sq)) return false;
+    double norm = std::sqrt(norm_sq);
+    return std::isfinite(norm) && norm > 1e-12;
+}
+
+std::vector<float> normalize_embedding(std::vector<float> v) {
+    double norm_sq = 0.0;
+    for (float x : v) {
+        if (!std::isfinite(x)) {
+            std::fill(v.begin(), v.end(), 0.0f);
+            return v;
+        }
+        double d = static_cast<double>(x);
+        norm_sq += d * d;
+    }
+    if (!std::isfinite(norm_sq)) {
+        std::fill(v.begin(), v.end(), 0.0f);
+        return v;
+    }
+    double norm = std::sqrt(norm_sq);
+    if (!std::isfinite(norm) || norm <= 1e-12) {
+        std::fill(v.begin(), v.end(), 0.0f);
+        return v;
+    }
+    for (float& x : v) x = static_cast<float>(static_cast<double>(x) / norm);
     return v;
 }
 
@@ -92,12 +118,17 @@ float cosine_similarity(const std::vector<float>& a, const std::vector<float>& b
     if (a.empty() || a.size() != b.size()) return 0.0f;
     double dot = 0.0, na = 0.0, nb = 0.0;
     for (size_t i = 0; i < a.size(); ++i) {
-        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
-        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
-        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) return 0.0f;
+        double da = static_cast<double>(a[i]);
+        double db = static_cast<double>(b[i]);
+        dot += da * db;
+        na += da * da;
+        nb += db * db;
     }
+    if (!std::isfinite(dot) || !std::isfinite(na) || !std::isfinite(nb)) return 0.0f;
     if (na <= 1e-20 || nb <= 1e-20) return 0.0f;
-    return static_cast<float>(dot / (std::sqrt(na) * std::sqrt(nb)));
+    double sim = dot / (std::sqrt(na) * std::sqrt(nb));
+    return std::isfinite(sim) ? static_cast<float>(sim) : 0.0f;
 }
 
 bool SpeakerProfile::load(const fs::path& path, std::string* error) {
@@ -109,27 +140,31 @@ bool SpeakerProfile::load(const fs::path& path, std::string* error) {
     try {
         json j = json::parse(*raw);
         if (!j.is_object()) throw std::runtime_error("expected JSON object");
-        name = j.value("name", std::string("default"));
-        model = j.value("model", std::string(""));
-        dim = j.value("dim", 0);
-        threshold = j.value("threshold", kDefaultSpeakerThreshold);
-        sample_count = j.value("sample_count", 0);
+        SpeakerProfile tmp;
+        tmp.name = j.value("name", std::string("default"));
+        tmp.model = j.value("model", std::string(""));
+        tmp.dim = j.value("dim", 0);
+        tmp.threshold = j.value("threshold", kDefaultSpeakerThreshold);
+        tmp.sample_count = j.value("sample_count", 0);
         if (!j.contains("embedding") || !j["embedding"].is_array())
             throw std::runtime_error("missing embedding array");
-        embedding.clear();
         for (const auto& v : j["embedding"]) {
             if (!v.is_number()) throw std::runtime_error("embedding contains a non-number");
             float f = v.get<float>();
             if (!std::isfinite(f)) throw std::runtime_error("embedding contains a non-finite value");
-            embedding.push_back(f);
+            tmp.embedding.push_back(f);
         }
-        if (embedding.empty()) throw std::runtime_error("empty embedding");
-        if (dim <= 0) dim = static_cast<int>(embedding.size());
-        if (static_cast<size_t>(dim) != embedding.size())
+        if (tmp.embedding.empty()) throw std::runtime_error("empty embedding");
+        if (tmp.dim < 0) throw std::runtime_error("invalid embedding dimension");
+        if (tmp.dim == 0) tmp.dim = static_cast<int>(tmp.embedding.size());
+        if (static_cast<size_t>(tmp.dim) != tmp.embedding.size())
             throw std::runtime_error("dimension does not match embedding length");
-        if (!std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0)
+        if (!std::isfinite(tmp.threshold) || tmp.threshold < 0.0 || tmp.threshold > 1.0)
             throw std::runtime_error("invalid threshold");
-        embedding = normalize_embedding(std::move(embedding));
+        if (!has_finite_nonzero_norm(tmp.embedding))
+            throw std::runtime_error("embedding is zero or non-finite");
+        tmp.embedding = normalize_embedding(std::move(tmp.embedding));
+        *this = std::move(tmp);
         return true;
     } catch (const std::exception& e) {
         if (error) *error = std::string("invalid voice profile: ") + e.what();
@@ -138,12 +173,28 @@ bool SpeakerProfile::load(const fs::path& path, std::string* error) {
 }
 
 bool SpeakerProfile::save(const fs::path& path, std::string* error) const {
+    if (embedding.empty()) {
+        if (error) *error = "invalid voice profile: empty embedding";
+        return false;
+    }
+    if (!has_finite_nonzero_norm(embedding)) {
+        if (error) *error = "invalid voice profile: embedding is zero or non-finite";
+        return false;
+    }
+    if (dim <= 0 || static_cast<size_t>(dim) != embedding.size()) {
+        if (error) *error = "invalid voice profile: dimension does not match embedding length";
+        return false;
+    }
+    if (!std::isfinite(threshold) || threshold < 0.0 || threshold > 1.0) {
+        if (error) *error = "invalid voice profile: threshold must be in [0, 1]";
+        return false;
+    }
     try {
         json j;
         j["version"] = 1;
         j["name"] = name;
         j["model"] = model;
-        j["dim"] = dim > 0 ? dim : static_cast<int>(embedding.size());
+        j["dim"] = dim;
         j["threshold"] = threshold;
         j["sample_count"] = sample_count;
         j["embedding"] = embedding;
@@ -227,7 +278,6 @@ bool SpeakerEmbeddingExtractor::load(const fs::path& model_path, std::string* er
         api->handle = nullptr;
         return false;
     }
-    lib_ = h;
     model_ = const_cast<void*>(m);
     dim_ = d;
     library_path_ = found->string();
@@ -244,7 +294,6 @@ void SpeakerEmbeddingExtractor::close() {
         // Api destructor owns the dlopen handle.
         api_.reset();
     }
-    lib_ = nullptr;
     library_path_.clear();
 }
 
@@ -279,10 +328,14 @@ bool SpeakerEmbeddingExtractor::extract(const std::vector<float>& samples_16k,
         if (error) *error = "speaker embedding extraction failed";
         return false;
     }
-    if (out) out->assign(vec, vec + dim_);
+    std::vector<float> emb(vec, vec + dim_);
     api_->destroy_embedding(vec);
     api_->destroy_stream(stream);
-    if (out) *out = normalize_embedding(std::move(*out));
+    if (!has_finite_nonzero_norm(emb)) {
+        if (error) *error = "speaker embedding is zero or non-finite";
+        return false;
+    }
+    if (out) *out = normalize_embedding(std::move(emb));
     return true;
 }
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
 #include <cstdlib>
 #include <set>
@@ -79,6 +80,12 @@ std::string py_lower_trim(std::string s) {
     return s;
 }
 
+bool is_valid_bool_string(const std::string& raw) {
+    std::string v = py_lower_trim(raw);
+    return v == "true" || v == "false" || v == "1" || v == "0" ||
+           v == "yes" || v == "no" || v == "on" || v == "off";
+}
+
 bool parse_bool_string(const std::string& raw) {
     std::string v = py_lower_trim(raw);
     return !(v == "0" || v == "false" || v == "no" || v == "off" || v.empty());
@@ -102,24 +109,25 @@ bool parse_double_string(const std::string& raw, double* out) {
 bool parse_int_string(const std::string& raw, int64_t* out) {
     std::string s = trim(raw);
     if (s.empty()) return false;
-    // Runtime coercion uses int(float(raw)), so decimal/exponent strings work too.
+    bool is_float_syntax = s.find_first_of(".eE") != std::string::npos;
+    if (!is_float_syntax) {
+        char* end = nullptr;
+        errno = 0;
+        long long v = std::strtoll(s.c_str(), &end, 10);
+        if (end == s.c_str() || !end || errno == ERANGE) return false;
+        while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+        if (*end != '\0') return false;
+        *out = static_cast<int64_t>(v);
+        return true;
+    }
+    // Decimal/exponent syntax: runtime coercion uses int(float(raw)).
     char* end = nullptr;
     errno = 0;
     double d = std::strtod(s.c_str(), &end);
-    if (end != s.c_str() && end) {
-        while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-        if (*end == '\0' && std::isfinite(d) && d >= -9.22e18 && d <= 9.22e18) {
-            *out = static_cast<int64_t>(d);
-            return true;
-        }
-    }
-    // Fall back to pure integer parsing (covers very large integers without float precision).
-    end = nullptr;
-    long long v = std::strtoll(s.c_str(), &end, 10);
-    if (end == s.c_str() || !end) return false;
+    if (end == s.c_str() || !end || errno == ERANGE) return false;
     while (*end && std::isspace(static_cast<unsigned char>(*end))) ++end;
-    if (*end != '\0') return false;
-    *out = static_cast<int64_t>(v);
+    if (*end != '\0' || !std::isfinite(d) || d < -9.22e18 || d > 9.22e18) return false;
+    *out = static_cast<int64_t>(d);
     return true;
 }
 
@@ -157,9 +165,9 @@ void check_bool(const std::string& section, const ConfigTable& data, const std::
     auto it = data.find(key);
     if (it == data.end()) return;
     auto t = it->second.type;
-    if (!(t == ConfigValue::Type::Bool || t == ConfigValue::Type::String || t == ConfigValue::Type::Int)) {
-        issues.push_back({"error", section, key, "expected a boolean"});
-    }
+    if (t == ConfigValue::Type::Bool || t == ConfigValue::Type::Int) return;
+    if (t == ConfigValue::Type::String && is_valid_bool_string(it->second.s)) return;
+    issues.push_back({"error", section, key, "expected a boolean, got " + value_repr(it->second)});
 }
 
 void check_number(const std::string& section, const ConfigTable& data, const std::string& key,
@@ -201,12 +209,12 @@ void check_number(const std::string& section, const ConfigTable& data, const std
     }
     if (minimum && value < *minimum) {
         std::ostringstream ss;
-        ss << "must be >= " << *minimum << " (got " << (integer ? std::to_string((long long)value) : value_repr(raw)) << ")";
+        ss << "must be >= " << *minimum << " (got " << value_repr(raw) << ")";
         issues.push_back({"error", section, key, ss.str()});
     }
     if (maximum && value > *maximum) {
         std::ostringstream ss;
-        ss << "must be <= " << *maximum << " (got " << (integer ? std::to_string((long long)value) : value_repr(raw)) << ")";
+        ss << "must be <= " << *maximum << " (got " << value_repr(raw) << ")";
         issues.push_back({"error", section, key, ss.str()});
     }
 }
@@ -309,7 +317,10 @@ std::string cfg_str(const ConfigTable& cfg, const std::string& env_key,
 
 bool cfg_bool(const ConfigTable& cfg, const std::string& env_key,
               const std::string& toml_key, bool def) {
-    if (auto ev = env_value(env_key)) return parse_bool_string(*ev);
+    if (auto ev = env_value(env_key)) {
+        if (trim(*ev).empty()) return def;
+        return parse_bool_string(*ev);
+    }
     auto it = cfg.find(toml_key);
     if (it == cfg.end()) return def;
     const auto& val = it->second;
@@ -346,12 +357,12 @@ double cfg_float(const ConfigTable& cfg, const std::string& env_key,
     else if (raw->type == ConfigValue::Type::Float) { v = raw->f; ok = true; }
     else if (raw->type == ConfigValue::Type::String) { ok = parse_double_string(raw->s, &v); }
     if (!ok) {
-        log_warn("Invalid numeric value for " + env_key + "=" + value_repr(*raw) +
+        log_warn("Invalid numeric value for " + toml_key + "=" + value_repr(*raw) +
                  "; using default " + std::to_string(def));
         return def;
     }
     if (!std::isfinite(v)) {
-        log_warn("Non-finite numeric value for " + env_key + "=" + value_repr(*raw) +
+        log_warn("Non-finite numeric value for " + toml_key + "=" + value_repr(*raw) +
                  "; using default " + std::to_string(def));
         return def;
     }
@@ -385,7 +396,7 @@ int64_t cfg_int(const ConfigTable& cfg, const std::string& env_key,
         ok = parse_int_string(raw.s, &v);
     }
     if (!ok) {
-        log_warn("Invalid integer value for " + env_key + "=" + value_repr(raw) +
+        log_warn("Invalid integer value for " + toml_key + "=" + value_repr(raw) +
                  "; using default " + std::to_string(def));
         return def;
     }
@@ -449,8 +460,8 @@ std::vector<ConfigIssue> validate_config_data(const ConfigTable& data) {
     check_str("server", *server, "hotwords", issues);
     check_str("server", *server, "language", issues);
     check_number("server", *server, "port", issues, true, 1, 65535);
-    check_number("server", *server, "max_upload_mb", issues, false, 0.1);
-    check_number("server", *server, "max_audio_seconds", issues, false, 1);
+    check_number("server", *server, "max_upload_mb", issues, false, 0.1, 1024.0);
+    check_number("server", *server, "max_audio_seconds", issues, false, 1, 86400.0);
     check_number("server", *server, "ffmpeg_timeout", issues, false, 1);
     check_number("server", *server, "idle_unload_seconds", issues, false, 0);
     check_number("server", *server, "game_unload_grace_seconds", issues, false, 0);

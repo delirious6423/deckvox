@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -167,7 +168,14 @@ struct HttpResult {
 };
 
 std::string auth_header_value() {
-    std::string token = trim(env_or("VOICE_API_TOKEN", ""));
+    if (auto ev = env_value("VOICE_API_TOKEN")) {
+        std::string token = trim(*ev);
+        return token.empty() ? "" : ("Bearer " + token);
+    }
+    ParsedToml parsed = parse_toml_file(config_path());
+    if (!parsed.ok) return "";
+    const ConfigTable* server_cfg = section_dict(parsed.data, "server");
+    std::string token = trim(cfg_str(*server_cfg, "VOICE_API_TOKEN", "api_token", ""));
     return token.empty() ? "" : ("Bearer " + token);
 }
 
@@ -204,15 +212,16 @@ HttpResult http_request(const std::string& base_url, const std::string& method, 
         res = cli.Post(full_path, headers);
     }
     if (!res) {
+        std::string err_str = httplib::to_string(res.error());
         if (res.error() == httplib::Error::ConnectionTimeout) {
-            out.error = HttpError::Connect;
-            out.message = httplib::to_string(res.error());
-        } else if (res.error() == httplib::Error::Read || res.error() == httplib::Error::Write) {
             out.error = HttpError::Timeout;
-            out.message = httplib::to_string(res.error());
+            out.message = err_str;
+        } else if (res.error() == httplib::Error::Read || res.error() == httplib::Error::Write) {
+            out.error = HttpError::Other;
+            out.message = "HTTP request failed during I/O (" + err_str + ")";
         } else {
             out.error = HttpError::Connect;
-            out.message = httplib::to_string(res.error());
+            out.message = err_str;
         }
         return out;
     }
@@ -235,16 +244,32 @@ bool valid_utf8(const std::string& s) {
     size_t i = 0;
     while (i < s.size()) {
         unsigned char c = static_cast<unsigned char>(s[i]);
+        char32_t cp = 0;
         size_t n = 0;
-        if (c < 0x80) n = 1;
-        else if ((c & 0xE0) == 0xC0) n = 2;
-        else if ((c & 0xF0) == 0xE0) n = 3;
-        else if ((c & 0xF8) == 0xF0) n = 4;
-        else return false;
+        if (c < 0x80) {
+            cp = c;
+            n = 1;
+        } else if ((c & 0xE0) == 0xC0) {
+            cp = c & 0x1Fu;
+            n = 2;
+        } else if ((c & 0xF0) == 0xE0) {
+            cp = c & 0x0Fu;
+            n = 3;
+        } else if ((c & 0xF8) == 0xF0) {
+            cp = c & 0x07u;
+            n = 4;
+        } else {
+            return false;
+        }
         if (i + n > s.size()) return false;
         for (size_t k = 1; k < n; ++k) {
-            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return false;
+            unsigned char cc = static_cast<unsigned char>(s[i + k]);
+            if ((cc & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (cc & 0x3Fu);
         }
+        if (n == 2 && cp < 0x80) return false;
+        if (n == 3 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF))) return false;
+        if (n == 4 && (cp < 0x10000 || cp > 0x10FFFF)) return false;
         i += n;
     }
     return true;
@@ -286,8 +311,7 @@ bool pid_looks_like_daemon_impl(int pid) {
         return slash == std::string::npos ? p : p.substr(slash + 1);
     };
     std::string b0 = base(parts[0]);
-    if (parts[0].find(' ') == std::string::npos &&
-        (b0 == "deckvox-daemon" || b0 == "dictation_daemon.py")) {
+    if (b0 == "deckvox-daemon" || b0 == "dictation_daemon.py") {
         return true;
     }
     if (parts.size() >= 2) {
@@ -380,12 +404,15 @@ bool send_daemon_action(const std::string& action) {
 
 int report_http_error(const HttpResult& r, const std::string& url) {
     if (r.error == HttpError::Connect) {
-        std::cerr << "Could not connect to voice server at " << url
-                  << ". Start it with: systemctl --user start deckvox-server.service\n";
+        std::cerr << "Could not connect to voice server at " << url;
+        if (!r.message.empty()) std::cerr << " (" << r.message << ")";
+        std::cerr << ". Start it with: systemctl --user start deckvox-server.service\n";
     } else if (r.error == HttpError::Timeout) {
-        std::cerr << "Request to voice server at " << url << " timed out.\n";
+        std::cerr << "Request to voice server at " << url << " timed out";
+        if (!r.message.empty()) std::cerr << " (" << r.message << ")";
+        std::cerr << ".\n";
     } else {
-        std::cerr << r.message << "\n";
+        std::cerr << (r.message.empty() ? ("HTTP request to " + url + " failed.") : r.message) << "\n";
     }
     return 1;
 }
@@ -630,13 +657,10 @@ int cmd_selftest(const std::string& url) {
         std::cout << "Health (before): " << j.dump() << "\n";
     }
     bool asr_failed = false;
-    std::string failure_message;
-    HttpError failure_err = HttpError::None;
     int rc = 0;
     try {
         HttpResult load = http_request(url, "POST", "/v1/models/load", 120.0);
         if (!load.ok) {
-            failure_err = load.error;
             report_http_error(load, url);
             asr_failed = true;
             rc = 1;
@@ -689,10 +713,6 @@ int cmd_selftest(const std::string& url) {
             rc = report_http_error(un, url);
         }
     }
-    if (asr_failed && !failure_message.empty()) {
-        // report_http_error already printed; avoid duplicate text.
-    }
-    (void)failure_err;
     return rc;
 }
 
@@ -705,7 +725,7 @@ bool capture_mic_samples(double seconds, std::vector<float>* out, std::string* e
         return false;
     }
     std::string raw, err;
-    int rc = run_command({*pw, "--rate=16000", "--channels=1", "--format=s16", "-"}, &raw, &err,
+    int rc = run_command({*pw, "--rate=16000", "--channels=1", "--format=s16", "--raw", "-"}, &raw, &err,
                          std::clamp(seconds, 1.0, 60.0));
     // run_command returns 124 after intentionally ending the recording.
     if (rc != 0 && rc != 124) {
@@ -783,8 +803,9 @@ int cmd_voice(const std::string& action, const fs::path& profile_path, const fs:
     }
     if (record_sec) {
         std::vector<float> samples;
-        std::cerr << "Recording " << *record_sec << "s from default PipeWire source...\n";
-        if (!capture_mic_samples(*record_sec, &samples, &err)) {
+        double clamped_sec = std::clamp(*record_sec, 1.0, 60.0);
+        std::cerr << "Recording " << clamped_sec << "s from default PipeWire source...\n";
+        if (!capture_mic_samples(clamped_sec, &samples, &err)) {
             std::cerr << "error: " << err << "\n";
             return 1;
         }
@@ -795,7 +816,8 @@ int cmd_voice(const std::string& action, const fs::path& profile_path, const fs:
             std::cerr << "error: --threshold must be between 0.0 and 1.0\n";
             return 2;
         }
-        std::vector<float> sum;
+        constexpr size_t kMaxSpeakerSamples = 16000 * 60;
+        std::vector<double> sum;
         long long total_samples = 0;
         int used_clips = 0;
         for (size_t i = 0; i < clips.size(); ++i) {
@@ -804,20 +826,32 @@ int cmd_voice(const std::string& action, const fs::path& profile_path, const fs:
                 std::cerr << "warning: clip " << (i + 1) << " skipped: " << err << "\n";
                 continue;
             }
-            if (sum.empty()) sum.assign(emb.size(), 0.0f);
+            if (sum.empty()) sum.assign(emb.size(), 0.0);
             if (sum.size() != emb.size()) {
                 std::cerr << "error: embedding dimension mismatch within enrollment\n";
                 return 1;
             }
-            double weight = static_cast<double>(std::max<size_t>(1, clips[i].size()));
+            size_t effective_samples =
+                std::min<size_t>(std::max<size_t>(1, clips[i].size()), kMaxSpeakerSamples);
+            double weight = static_cast<double>(effective_samples);
             for (size_t j = 0; j < emb.size(); ++j)
-                sum[j] += static_cast<float>(emb[j] * weight);
-            total_samples += static_cast<long long>(clips[i].size());
+                sum[j] += static_cast<double>(emb[j]) * weight;
+            total_samples += static_cast<long long>(std::min<size_t>(clips[i].size(), kMaxSpeakerSamples));
             ++used_clips;
         }
         if (used_clips == 0) {
             std::cerr << "error: no usable speech clips for enrollment (" << err << ")\n";
             return 1;
+        }
+        std::vector<float> avg;
+        avg.reserve(sum.size());
+        double norm_sq = 0.0;
+        for (double d : sum) norm_sq += d * d;
+        double norm = std::isfinite(norm_sq) ? std::sqrt(norm_sq) : 0.0;
+        if (std::isfinite(norm) && norm > 1e-12) {
+            for (double d : sum) avg.push_back(static_cast<float>(d / norm));
+        } else {
+            avg.assign(sum.size(), 0.0f);
         }
         SpeakerProfile profile;
         profile.name = name;
@@ -825,7 +859,7 @@ int cmd_voice(const std::string& action, const fs::path& profile_path, const fs:
         profile.dim = extractor.dim();
         profile.threshold = threshold.value_or(kDefaultSpeakerThreshold);
         profile.sample_count = static_cast<int>(std::min<long long>(total_samples, INT32_MAX));
-        profile.embedding = normalize_embedding(std::move(sum));
+        profile.embedding = normalize_embedding(std::move(avg));
         if (!profile.save(profile_path, &err)) {
             std::cerr << "error: " << err << "\n";
             return 1;
@@ -952,11 +986,17 @@ int cmd_doctor(const std::string& url_arg) {
         st.result("FAIL", "server", "401 unauthorized (set VOICE_API_TOKEN for the CLI)");
     } else if (h.status >= 400) {
         st.result("FAIL", "server", "HTTP " + std::to_string(h.status) + " from " + url + "/health");
+    } else if (!h.ok) {
+        st.result("FAIL", "server", h.message.empty() ? ("request failed at " + url) : h.message);
     } else {
         try {
             json body = json::parse(h.body);
             bool loaded = body.value("asr_loaded", false);
-            std::string ver = body.contains("version") ? body["version"].dump() : "?";
+            std::string ver = "?";
+            if (body.contains("version")) {
+                const auto& v = body["version"];
+                ver = v.is_string() ? v.get<std::string>() : v.dump();
+            }
             std::string rss = body.contains("current_rss_mb") ? body["current_rss_mb"].dump() : "?";
             st.result("PASS", "server", url + " v" + ver + ", ASR " +
                                     (loaded ? "loaded" : "unloaded (lazy)") + ", RSS " + rss + " MB");
@@ -1105,6 +1145,23 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
         std::cerr << "'pw-record' not found on PATH.\n";
         return 1;
     }
+    BaseUrl cb;
+    bool has_chat = !chat_url.empty();
+    if (has_chat) {
+        std::string err;
+        if (!parse_base_url(chat_url, &cb, &err)) {
+            std::cerr << "Invalid chat URL '" << chat_url << "': " << err << "\n";
+            return 1;
+        }
+    }
+    fs::path rt = cli_runtime_dir();
+    std::error_code ec;
+    fs::create_directories(rt, ec);
+    if (ec) {
+        std::cerr << "Cannot create runtime directory " << rt.string() << ": " << ec.message() << "\n";
+        return 1;
+    }
+    chmod(rt.c_str(), 0700);
     auto read_enter = []() -> bool {
         std::string line;
         if (!std::getline(std::cin, line)) return false;
@@ -1113,22 +1170,23 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
     std::cout << "Press ENTER to start recording (Ctrl+C to quit)...\n";
     while (true) {
         if (!read_enter()) return 0;
-        std::string tmpl = "/tmp/deckvox-ptt-XXXXXX";
+        std::string tmpl = (rt / "ptt-XXXXXX.wav").string();
         std::vector<char> buf(tmpl.begin(), tmpl.end());
         buf.push_back('\0');
-        int fd = mkstemp(buf.data());
+        int fd = mkostemps(buf.data(), 4, O_CLOEXEC);
         if (fd < 0) {
-            std::cerr << "Cannot create temporary file\n";
+            std::cerr << "Cannot create temporary file: " << std::strerror(errno) << "\n";
             return 1;
         }
         close(fd);
-        std::string wav_path = buf.data();
-        std::string wav_name = "/tmp/deckvox-ptt.wav";
-        std::error_code ec;
-        fs::remove(wav_path, ec);
-        wav_name = wav_path + ".wav";
+        std::string wav_name = buf.data();
         std::cout << "Recording via PipeWire... press ENTER to stop.\n";
         pid_t pid = fork();
+        if (pid < 0) {
+            std::cerr << "Failed to start pw-record: " << std::strerror(errno) << "\n";
+            fs::remove(wav_name, ec);
+            continue;
+        }
         if (pid == 0) {
             int devnull = open("/dev/null", O_WRONLY);
             if (devnull >= 0) {
@@ -1141,18 +1199,20 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
             _exit(127);
         }
         bool stop_ok = read_enter();
-        if (pid > 0) {
-            kill(pid, SIGINT);
-            int status = 0;
-            for (int i = 0; i < 50; ++i) {
-                pid_t w = waitpid(pid, &status, WNOHANG);
-                if (w == pid) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        kill(pid, SIGINT);
+        int status = 0;
+        bool reaped = false;
+        for (int i = 0; i < 50; ++i) {
+            pid_t w = waitpid(pid, &status, WNOHANG);
+            if (w == pid || w < 0) {
+                reaped = true;
+                break;
             }
-            if (waitpid(pid, &status, WNOHANG) == 0) {
-                kill(pid, SIGKILL);
-                waitpid(pid, &status, 0);
-            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            waitpid(pid, &status, 0);
         }
         if (!stop_ok) {
             fs::remove(wav_name, ec);
@@ -1163,7 +1223,6 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
         fs::remove(wav_name, ec);
         if (!ok || bytes.empty()) {
             std::cerr << "Recording failed or produced an empty file.\n";
-            fs::remove(wav_path, ec);
             continue;
         }
         httplib::MultipartFormDataItems items;
@@ -1184,36 +1243,32 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
         std::string lat = asr.contains("latency_ms") ? asr["latency_ms"].dump() : "?";
         std::string rtf = asr.contains("rtf") ? asr["rtf"].dump() : "?";
         std::cout << "[You] (" << lat << "ms, RTF " << rtf << "): " << text << "\n";
-        if (!text.empty() && !chat_url.empty()) {
-            BaseUrl cb;
-            std::string err;
-            if (!parse_base_url(chat_url, &cb, &err)) {
-                std::cerr << "Chat request to " << chat_url << " failed: " << err << "\n";
+        if (!text.empty() && has_chat) {
+            std::string path = cb.prefix.empty() ? "/" : cb.prefix;
+            httplib::Client cli(cb.host, cb.port);
+            cli.set_connection_timeout(10, 0);
+            cli.set_read_timeout(120, 0);
+            cli.set_write_timeout(120, 0);
+            cli.set_follow_location(false);
+            httplib::Headers headers;
+            if (!api_key.empty()) headers.emplace("Authorization", "Bearer " + api_key);
+            json payload = {{"model", chat_model},
+                            {"messages", json::array({{{"role", "user"}, {"content", text}}})}};
+            auto cr = cli.Post(path, headers, payload.dump(), "application/json");
+            if (!cr) {
+                std::cerr << "Chat request to " << chat_url << " failed: "
+                          << httplib::to_string(cr.error()) << "\n";
+            } else if (cr->status < 200 || cr->status >= 300) {
+                std::cerr << "Chat request to " << chat_url << " failed: HTTP " << cr->status << "\n";
             } else {
-                std::string path = cb.prefix;
-                httplib::Client cli(cb.host, cb.port);
-                cli.set_read_timeout(120, 0);
-                cli.set_write_timeout(120, 0);
-                httplib::Headers headers;
-                if (!api_key.empty()) headers.emplace("Authorization", "Bearer " + api_key);
-                json payload = {{"model", chat_model},
-                                {"messages", json::array({{{"role", "user"}, {"content", text}}})}};
-                auto cr = cli.Post(path, headers, payload.dump(), "application/json");
-                if (!cr) {
-                    std::cerr << "Chat request to " << chat_url << " failed: "
-                              << httplib::to_string(cr.error()) << "\n";
-                } else if (cr->status < 200 || cr->status >= 300) {
-                    std::cerr << "Chat request to " << chat_url << " failed: HTTP " << cr->status << "\n";
-                } else {
-                    try {
-                        json resp = json::parse(cr->body);
-                        std::string reply = resp.at("choices").at(0).at("message").at("content").get<std::string>();
-                        while (!reply.empty() && (reply.back() == ' ' || reply.back() == '\n' || reply.back() == '\r'))
-                            reply.pop_back();
-                        std::cout << "[AI]: " << reply << "\n";
-                    } catch (const std::exception&) {
-                        std::cerr << "[AI]: <unexpected chat response shape>\n";
-                    }
+                try {
+                    json resp = json::parse(cr->body);
+                    std::string reply = resp.at("choices").at(0).at("message").at("content").get<std::string>();
+                    while (!reply.empty() && (reply.back() == ' ' || reply.back() == '\n' || reply.back() == '\r'))
+                        reply.pop_back();
+                    std::cout << "[AI]: " << reply << "\n";
+                } catch (const std::exception&) {
+                    std::cerr << "[AI]: <unexpected chat response shape>\n";
                 }
             }
         }
@@ -1276,7 +1331,7 @@ int run_cli(int argc, char** argv) {
     // Validate URL for network commands and provide clean errors.
     auto requires_url = [&]() -> bool {
         return cmd == "health" || cmd == "load" || cmd == "unload" || cmd == "transcribe" ||
-               cmd == "selftest" || (cmd == "ptt");
+               cmd == "selftest" || cmd == "ptt" || cmd == "doctor";
     };
     if (requires_url()) {
         BaseUrl parsed;
@@ -1303,15 +1358,15 @@ int run_cli(int argc, char** argv) {
             return 2;
         }
         std::string action = args[pos++];
-        DaemonConfig dcfg;
-        try {
-            dcfg = load_daemon_config();
-        } catch (const std::exception& e) {
-            std::cerr << "error: " << e.what() << "\n";
-            return 1;
+        ParsedToml parsed_cfg = parse_toml_file(config_path());
+        const ConfigTable* server_cfg = section_dict(parsed_cfg.data, "server");
+        const ConfigTable* dict_cfg = section_dict(parsed_cfg.data, "dictation");
+        if (auto it = parsed_cfg.data.find("dictation");
+            it == parsed_cfg.data.end()) {
+            dict_cfg = &parsed_cfg.data;
         }
         fs::path profile = default_speaker_profile_path();
-        fs::path model = dcfg.speaker_model_path;
+        fs::path model = resolve_speaker_model_path(*dict_cfg, *server_cfg);
         std::string name = "default";
         std::optional<double> threshold;
         std::optional<double> record_sec;
@@ -1343,10 +1398,11 @@ int run_cli(int argc, char** argv) {
                 try {
                     size_t used = 0;
                     double val = std::stod(*v, &used);
-                    if (used != v->size() || !std::isfinite(val)) throw std::invalid_argument("bad");
+                    if (used != v->size() || !std::isfinite(val) || val < 0.0 || val > 1.0)
+                        throw std::invalid_argument("bad");
                     threshold = val;
                 } catch (...) {
-                    std::cerr << "error: invalid --threshold value: " << *v << "\n";
+                    std::cerr << "error: --threshold must be a finite number between 0.0 and 1.0\n";
                     return 2;
                 }
             } else if (a == "--record") {

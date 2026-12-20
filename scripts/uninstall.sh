@@ -26,7 +26,17 @@ for arg in "$@"; do
   esac
 done
 
+if [[ -z "${HOME:-}" ]]; then
+  echo "ERROR: HOME is not set; cannot locate ~/.config/systemd/user." >&2
+  echo "Run this from a normal login shell, or set HOME to your home directory." >&2
+  exit 1
+fi
+
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [[ -z "${PROJECT_DIR}" || "${PROJECT_DIR}" == "/" ]]; then
+  echo "ERROR: refusing to operate on invalid PROJECT_DIR: ${PROJECT_DIR@Q}" >&2
+  exit 1
+fi
 SERVICE_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/systemd/user"
 APP_DIR="${XDG_DATA_HOME:-${HOME}/.local/share}/applications"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/deckvox"
@@ -41,6 +51,10 @@ for path in \
   "${SERVICE_DIR}/deckvox-server.service" \
   "${APP_DIR}/deckvox-toggle.desktop"; do
   if [[ -e "${path}" || -L "${path}" ]]; then
+    if [[ -d "${path}" && ! -L "${path}" ]]; then
+      echo "WARNING: skipping unexpected directory: ${path}" >&2
+      continue
+    fi
     rm -f "${path}"
     echo "Removed ${path}"
     removed=$((removed + 1))
@@ -73,6 +87,9 @@ if [[ "${PURGE_CONFIG}" == "1" ]]; then
       removed=$((removed + 1))
     fi
   done
+  if [[ -d "${CONFIG_DIR}" ]]; then
+    rmdir "${CONFIG_DIR}" 2>/dev/null || true
+  fi
 fi
 if [[ "${PURGE_BINARIES}" == "1" ]]; then
   if [[ -f "${PROJECT_DIR}/CMakeLists.txt" || -d "${PROJECT_DIR}/src" || -d "${PROJECT_DIR}/.git" ]]; then

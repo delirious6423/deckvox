@@ -1,6 +1,7 @@
 #include "deckvox/common.hpp"
 
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cerrno>
 #include <csignal>
 #include <cstdio>
@@ -11,12 +12,16 @@
 #include <fstream>
 #include <iostream>
 #include <poll.h>
+#include <pwd.h>
 #include <sstream>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
+
+extern char** environ;
 
 namespace deckvox {
 
@@ -158,18 +163,37 @@ std::vector<char32_t> utf8_codepoints(std::string_view s) {
     size_t i = 0;
     while (i < s.size()) {
         unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            out.push_back(c);
+            ++i;
+            continue;
+        }
         char32_t cp = 0;
-        size_t n = 1;
-        if (c < 0x80) { cp = c; }
-        else if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; }
-        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; }
-        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; }
-        else { cp = 0xFFFD; n = 1; }
-        if (i + n > s.size()) { cp = 0xFFFD; n = 1; }
+        size_t n = 0;
+        char32_t min_cp = 0;
+        if ((c & 0xE0) == 0xC0) { cp = c & 0x1F; n = 2; min_cp = 0x80; }
+        else if ((c & 0xF0) == 0xE0) { cp = c & 0x0F; n = 3; min_cp = 0x800; }
+        else if ((c & 0xF8) == 0xF0) { cp = c & 0x07; n = 4; min_cp = 0x10000; }
+        else {
+            out.push_back(0xFFFD);
+            ++i;
+            continue;
+        }
+        if (i + n > s.size()) {
+            out.push_back(0xFFFD);
+            ++i;
+            continue;
+        }
+        bool valid = true;
         for (size_t k = 1; k < n; ++k) {
             unsigned char cc = static_cast<unsigned char>(s[i + k]);
-            if ((cc & 0xC0) != 0x80) { cp = 0xFFFD; n = 1; break; }
+            if ((cc & 0xC0) != 0x80) { valid = false; break; }
             cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (!valid || cp < min_cp || cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) {
+            out.push_back(0xFFFD);
+            ++i;
+            continue;
         }
         out.push_back(cp);
         i += n;
@@ -218,6 +242,14 @@ std::string utf8_lower_first_word(std::string s) {
 fs::path home_dir() {
     const char* h = std::getenv("HOME");
     if (h && *h) return fs::path(h);
+    long buf_sz = sysconf(_SC_GETPW_R_SIZE_MAX);
+    if (buf_sz < 0) buf_sz = 16384;
+    std::vector<char> buf(static_cast<size_t>(buf_sz));
+    struct passwd pwd{};
+    struct passwd* res = nullptr;
+    if (getpwuid_r(getuid(), &pwd, buf.data(), buf.size(), &res) == 0 && res && res->pw_dir && *res->pw_dir) {
+        return fs::path(res->pw_dir);
+    }
     return fs::path("/tmp");
 }
 
@@ -249,26 +281,40 @@ fs::path default_models_dir() {
 }
 
 bool mkdir_private(const fs::path& p) {
+    struct stat st{};
+    if (::lstat(p.c_str(), &st) == 0) {
+        if (S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+    } else if (errno != ENOENT) {
+        return false;
+    }
     std::error_code ec;
     fs::create_directories(p, ec);
     if (ec) return false;
-    chmod(p.c_str(), 0700);
+    if (::lstat(p.c_str(), &st) != 0 || S_ISLNK(st.st_mode) || !S_ISDIR(st.st_mode)) return false;
+    if (::chmod(p.c_str(), 0700) != 0) return false;
     return true;
 }
 
 bool write_file_private(const fs::path& p, std::string_view data, bool atomic) {
     std::error_code ec;
-    if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    fs::path target = p;
-    if (atomic) {
-        target = p;
-        target += ".tmp." + std::to_string(getpid());
+    if (p.has_parent_path()) {
+        fs::create_directories(p.parent_path(), ec);
+        if (ec) return false;
     }
-    int fd = ::open(target.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) return false;
+    std::string target_str = p.string();
+    int fd = -1;
+    if (atomic) {
+        std::string tmpl = target_str + ".tmp.XXXXXX";
+        fd = ::mkstemp(&tmpl[0]);
+        if (fd < 0) return false;
+        target_str = tmpl;
+    } else {
+        fd = ::open(target_str.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+        if (fd < 0) return false;
+    }
+    bool ok = (::fchmod(fd, 0600) == 0);
     size_t off = 0;
-    bool ok = true;
-    while (off < data.size()) {
+    while (ok && off < data.size()) {
         ssize_t n = ::write(fd, data.data() + off, data.size() - off);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -277,15 +323,15 @@ bool write_file_private(const fs::path& p, std::string_view data, bool atomic) {
         }
         off += static_cast<size_t>(n);
     }
-    ::fsync(fd);
-    ::close(fd);
+    if (ok && ::fsync(fd) != 0) ok = false;
+    if (::close(fd) != 0) ok = false;
     if (!ok) {
-        ::unlink(target.c_str());
+        if (atomic) ::unlink(target_str.c_str());
         return false;
     }
     if (atomic) {
-        if (::rename(target.c_str(), p.c_str()) != 0) {
-            ::unlink(target.c_str());
+        if (::rename(target_str.c_str(), p.c_str()) != 0) {
+            ::unlink(target_str.c_str());
             return false;
         }
     }
@@ -316,14 +362,95 @@ double monotonic_seconds() {
 
 std::string expand_user(const std::string& p) {
     if (starts_with(p, "~")) {
-        if (p.size() == 1 || p[1] == '/') return (home_dir() / p.substr(p.size() > 1 ? 2 : 1)).string();
+        if (p.size() == 1) return home_dir().string();
+        if (p[1] == '/') {
+            size_t idx = 1;
+            while (idx < p.size() && p[idx] == '/') ++idx;
+            if (idx == p.size()) return home_dir().string();
+            return (home_dir() / p.substr(idx)).string();
+        }
     }
     return p;
 }
 
+namespace {
+
+void build_envp(const std::map<std::string, std::string>& env_overrides,
+                std::vector<std::string>* storage,
+                std::vector<char*>* envp) {
+    std::map<std::string, std::string> merged;
+    if (environ) {
+        for (char** e = environ; *e; ++e) {
+            std::string_view sv(*e);
+            size_t eq = sv.find('=');
+            if (eq != std::string_view::npos) {
+                merged.emplace(std::string(sv.substr(0, eq)), std::string(sv.substr(eq + 1)));
+            }
+        }
+    }
+    for (const auto& [k, v] : env_overrides) {
+        merged[k] = v;
+    }
+    storage->clear();
+    storage->reserve(merged.size());
+    envp->clear();
+    envp->reserve(merged.size() + 1);
+    for (const auto& [k, v] : merged) {
+        storage->push_back(k + "=" + v);
+        envp->push_back(const_cast<char*>(storage->back().c_str()));
+    }
+    envp->push_back(nullptr);
+}
+
+std::string resolve_executable(const std::string& name,
+                               const std::map<std::string, std::string>& env_overrides) {
+    if (name.empty() || name.find('/') != std::string::npos) return name;
+    auto it = env_overrides.find("PATH");
+    const char* path = (it != env_overrides.end()) ? it->second.c_str() : std::getenv("PATH");
+    if (!path) return name;
+    for (const auto& dir : split(path, ':')) {
+        fs::path p = fs::path(dir.empty() ? "." : dir) / name;
+        if (access(p.c_str(), X_OK) == 0) return p.string();
+    }
+    return name;
+}
+
+void close_fds_from(int min_fd) {
+#ifdef __NR_close_range
+    if (::syscall(__NR_close_range, static_cast<unsigned int>(min_fd), ~0U, 0U) == 0) {
+        return;
+    }
+#endif
+    long max_fd = ::sysconf(_SC_OPEN_MAX);
+    if (max_fd <= 0) max_fd = 1024;
+    if (max_fd > 65536) max_fd = 65536;
+    for (int fd = min_fd; fd < static_cast<int>(max_fd); ++fd) {
+        ::close(fd);
+    }
+}
+
+pid_t waitpid_retry(pid_t pid, int* status, int options) {
+    pid_t wp = -1;
+    do {
+        wp = ::waitpid(pid, status, options);
+    } while (wp < 0 && errno == EINTR);
+    return wp;
+}
+
+}  // namespace
+
 int run_command(const std::vector<std::string>& argv, std::string* out, std::string* err,
                 double timeout_sec, const std::map<std::string, std::string>& env_overrides) {
     if (argv.empty()) return -1;
+    std::string exe = resolve_executable(argv[0], env_overrides);
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+    std::vector<std::string> env_storage;
+    std::vector<char*> cenvp;
+    build_envp(env_overrides, &env_storage, &cenvp);
+
     int out_pipe[2] = {-1, -1};
     int err_pipe[2] = {-1, -1};
     if (pipe(out_pipe) != 0) return -1;
@@ -343,12 +470,7 @@ int run_command(const std::vector<std::string>& argv, std::string* out, std::str
         int devnull = open("/dev/null", O_RDONLY);
         if (devnull >= 0) { dup2(devnull, STDIN_FILENO); close(devnull); }
         close(out_pipe[0]); close(out_pipe[1]); close(err_pipe[0]); close(err_pipe[1]);
-        for (const auto& [k, v] : env_overrides) setenv(k.c_str(), v.c_str(), 1);
-        std::vector<char*> cargv;
-        cargv.reserve(argv.size() + 1);
-        for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
-        cargv.push_back(nullptr);
-        execvp(cargv[0], cargv.data());
+        execve(exe.c_str(), cargv.data(), cenvp.data());
         _exit(127);
     }
     close(out_pipe[1]);
@@ -356,63 +478,73 @@ int run_command(const std::vector<std::string>& argv, std::string* out, std::str
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
     auto deadline = monotonic_seconds() + std::max(0.01, timeout_sec);
-    bool out_open = true, err_open = true, timed_out = false;
+    bool out_open = true, err_open = true, timed_out = false, reaped = false, wait_err = false;
+    int status = 0;
     std::string so, se;
-    while (out_open || err_open) {
+    while (out_open || err_open || !reaped) {
         double remain = deadline - monotonic_seconds();
         if (remain <= 0) { timed_out = true; break; }
-        struct pollfd fds[2];
-        int nf = 0;
-        if (out_open) fds[nf++] = {out_pipe[0], POLLIN, 0};
-        if (err_open) fds[nf++] = {err_pipe[0], POLLIN, 0};
-        int r = poll(fds, nf, static_cast<int>(std::min(remain, 0.2) * 1000));
-        if (r < 0 && errno != EINTR) break;
-        if (r > 0) {
-            char buf[8192];
-            for (int i = 0; i < nf; ++i) {
-                if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
-                bool is_out = fds[i].fd == out_pipe[0];
-                while (true) {
-                    ssize_t n = read(fds[i].fd, buf, sizeof(buf));
-                    if (n > 0) {
-                        if (is_out) { if (out) so.append(buf, n); }
-                        else if (err) se.append(buf, n);
-                    } else if (n == 0) {
-                        if (is_out) out_open = false; else err_open = false;
-                        break;
-                    } else {
-                        if (errno == EAGAIN || errno == EWOULDBLOCK) break;
-                        if (errno == EINTR) continue;
-                        if (is_out) out_open = false; else err_open = false;
-                        break;
+        if (out_open || err_open) {
+            struct pollfd fds[2];
+            int nf = 0;
+            if (out_open) fds[nf++] = {out_pipe[0], POLLIN, 0};
+            if (err_open) fds[nf++] = {err_pipe[0], POLLIN, 0};
+            int r = poll(fds, nf, static_cast<int>(std::min(remain, 0.2) * 1000));
+            if (r < 0 && errno != EINTR) break;
+            if (r > 0) {
+                char buf[8192];
+                for (int i = 0; i < nf; ++i) {
+                    if (!(fds[i].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                    bool is_out = fds[i].fd == out_pipe[0];
+                    while (true) {
+                        ssize_t n = read(fds[i].fd, buf, sizeof(buf));
+                        if (n > 0) {
+                            if (is_out) { if (out) so.append(buf, static_cast<size_t>(n)); }
+                            else if (err) se.append(buf, static_cast<size_t>(n));
+                        } else if (n == 0) {
+                            if (is_out) out_open = false; else err_open = false;
+                            break;
+                        } else {
+                            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                            if (errno == EINTR) continue;
+                            if (is_out) out_open = false; else err_open = false;
+                            break;
+                        }
                     }
                 }
             }
+        } else {
+            // Pipes reached EOF, wait briefly before polling waitpid again.
+            int wait_ms = static_cast<int>(std::min(remain, 0.02) * 1000);
+            if (wait_ms > 0) poll(nullptr, 0, wait_ms);
         }
-        int status = 0;
-        if (waitpid(pid, &status, WNOHANG) == pid) {
-            // Drain remaining pipe data briefly.
-            while (out_open || err_open) {
-                bool progress = false;
-                char buf[8192];
-                if (out_open) {
-                    ssize_t n = read(out_pipe[0], buf, sizeof(buf));
-                    if (n > 0) { if (out) so.append(buf, n); progress = true; }
-                    else if (n == 0 || (errno != EAGAIN && errno != EINTR)) out_open = false;
+        if (!reaped) {
+            pid_t wp = waitpid_retry(pid, &status, WNOHANG);
+            if (wp == pid) {
+                reaped = true;
+                // Drain remaining pipe data briefly.
+                while (out_open || err_open) {
+                    bool progress = false;
+                    char buf[8192];
+                    if (out_open) {
+                        ssize_t n = read(out_pipe[0], buf, sizeof(buf));
+                        if (n > 0) { if (out) so.append(buf, static_cast<size_t>(n)); progress = true; }
+                        else if (n < 0 && errno == EINTR) { progress = true; }
+                        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) out_open = false;
+                    }
+                    if (err_open) {
+                        ssize_t n = read(err_pipe[0], buf, sizeof(buf));
+                        if (n > 0) { if (err) se.append(buf, static_cast<size_t>(n)); progress = true; }
+                        else if (n < 0 && errno == EINTR) { progress = true; }
+                        else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) err_open = false;
+                    }
+                    if (!progress) break;
                 }
-                if (err_open) {
-                    ssize_t n = read(err_pipe[0], buf, sizeof(buf));
-                    if (n > 0) { if (err) se.append(buf, n); progress = true; }
-                    else if (n == 0 || (errno != EAGAIN && errno != EINTR)) err_open = false;
-                }
-                if (!progress) break;
+                break;
+            } else if (wp < 0) {
+                wait_err = true;
+                break;
             }
-            close(out_pipe[0]); close(err_pipe[0]);
-            if (out) *out = so;
-            if (err) *err = se;
-            if (WIFEXITED(status)) return WEXITSTATUS(status);
-            if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
-            return -1;
         }
     }
     close(out_pipe[0]);
@@ -421,11 +553,14 @@ int run_command(const std::vector<std::string>& argv, std::string* out, std::str
         kill(-pid, SIGKILL);
         kill(pid, SIGKILL);
     }
-    int status = 0;
-    waitpid(pid, &status, 0);
+    if (!reaped) {
+        pid_t wp = waitpid_retry(pid, &status, 0);
+        if (wp < 0) wait_err = true;
+    }
     if (out) *out = so;
     if (err) *err = se;
     if (timed_out) return 124;
+    if (wait_err) return -1;
     if (WIFEXITED(status)) return WEXITSTATUS(status);
     if (WIFSIGNALED(status)) return 128 + WTERMSIG(status);
     return -1;
@@ -434,8 +569,22 @@ int run_command(const std::vector<std::string>& argv, std::string* out, std::str
 void spawn_detached(const std::vector<std::string>& argv,
                     const std::map<std::string, std::string>& env_overrides) {
     if (argv.empty()) return;
+    std::string exe = resolve_executable(argv[0], env_overrides);
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+    std::vector<std::string> env_storage;
+    std::vector<char*> cenvp;
+    build_envp(env_overrides, &env_storage, &cenvp);
+
     pid_t pid = fork();
-    if (pid != 0) return;
+    if (pid < 0) return;
+    if (pid > 0) {
+        int status = 0;
+        waitpid_retry(pid, &status, 0);
+        return;
+    }
     setsid();
     pid_t pid2 = fork();
     if (pid2 != 0) _exit(0);
@@ -444,13 +593,10 @@ void spawn_detached(const std::vector<std::string>& argv,
         dup2(devnull, STDIN_FILENO);
         dup2(devnull, STDOUT_FILENO);
         dup2(devnull, STDERR_FILENO);
-        close(devnull);
+        if (devnull > STDERR_FILENO) close(devnull);
     }
-    for (const auto& [k, v] : env_overrides) setenv(k.c_str(), v.c_str(), 1);
-    std::vector<char*> cargv;
-    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
-    cargv.push_back(nullptr);
-    execvp(cargv[0], cargv.data());
+    close_fds_from(3);
+    execve(exe.c_str(), cargv.data(), cenvp.data());
     _exit(127);
 }
 
@@ -500,22 +646,25 @@ bool pid_looks_like_daemon(int pid) {
     }
     if (start < raw->size()) parts.emplace_back(raw->substr(start));
     if (parts.empty()) return false;
-    if (parts[0].find(' ') == std::string::npos) {
-        std::string b = base_name_of(parts[0]);
-        if (b == "deckvox-daemon" || b == "deckvox" || b == "dictation_daemon.py") {
-            if (b == "deckvox" && parts.size() >= 2 && parts[1] != "daemon") return false;
-            return true;
-        }
+    std::string b = base_name_of(parts[0]);
+    if (b == "deckvox-daemon" || b == "deckvox" || b == "dictation_daemon.py") {
+        if (b == "deckvox" && parts.size() >= 2 && parts[1] != "daemon") return false;
+        return true;
     }
     return false;
 }
 
 bool is_loopback_host(const std::string& host) {
     std::string h = lower(trim(strip_brackets(host)));
-    if (h == "localhost" || h == "::1" || h == "127.0.0.1") return true;
-    if (starts_with(h, "127.")) return true;
-    // Parse remaining IPv4 loopback range strictly.
-    if (h.rfind("127.", 0) == 0) return true;
+    if (h == "localhost") return true;
+    struct in_addr addr4{};
+    if (inet_pton(AF_INET, h.c_str(), &addr4) == 1) {
+        return (ntohl(addr4.s_addr) & 0xFF000000u) == 0x7F000000u;
+    }
+    struct in6_addr addr6{};
+    if (inet_pton(AF_INET6, h.c_str(), &addr6) == 1) {
+        return IN6_IS_ADDR_LOOPBACK(&addr6) != 0;
+    }
     return false;
 }
 

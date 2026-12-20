@@ -13,12 +13,12 @@ pid_is_daemon() {
   local pid="$1"
   [[ -r "/proc/${pid}/cmdline" ]] || return 1
   local -a args=()
-  mapfile -d '' -t args < "/proc/${pid}/cmdline"
+  mapfile -d '' -t args < "/proc/${pid}/cmdline" 2>/dev/null || return 1
   [[ "${#args[@]}" -gt 0 ]] || return 1
   # Structural match on the native executable path in argv[0]. A process merely
   # *mentioning* the daemon name in arguments (editor, grep, tail) is never signalled.
   local base0="${args[0]##*/}"
-  [[ "${args[0]}" != *" "* && "${base0}" == "deckvox-daemon" ]]
+  [[ "${base0}" == "deckvox-daemon" ]]
 }
 
 if [[ -f "${PID_FILE}" ]]; then

@@ -15,9 +15,30 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+extern char** environ;
+
 namespace deckvox {
 namespace {
 using json = nlohmann::json;
+
+std::vector<std::string> build_env_strings(const std::map<std::string, std::string>& overrides) {
+    std::vector<std::string> out;
+    if (environ) {
+        for (char** p = environ; *p; ++p) {
+            std::string entry(*p);
+            size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                std::string key = entry.substr(0, eq);
+                if (overrides.count(key)) continue;
+            }
+            out.push_back(std::move(entry));
+        }
+    }
+    for (const auto& [k, v] : overrides) {
+        if (!k.empty()) out.push_back(k + "=" + v);
+    }
+    return out;
+}
 }
 
 HudBridge::HudBridge(fs::path runtime_dir, bool enabled, double idle_close_sec, std::string position,
@@ -99,11 +120,16 @@ void HudBridge::push_stdin_locked(const std::string& raw_json) {
     if (proc_pid_ <= 0 || in_fd_ < 0) return;
     std::string line = raw_json + "\n";
     size_t off = 0;
+    auto deadline = Clock::now() + std::chrono::milliseconds(50);
     while (off < line.size()) {
         ssize_t n = ::write(in_fd_, line.data() + off, line.size() - off);
         if (n < 0) {
             if (errno == EINTR) continue;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (Clock::now() >= deadline) {
+                    log_debug("HUD stdin write timed out; dropping frame update");
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(2));
                 continue;
             }
@@ -127,6 +153,14 @@ void HudBridge::spawn_locked() {
         enabled_ = false;
         return;
     }
+    std::map<std::string, std::string> child_env = disp_env;
+    child_env["DICTATION_HUD_POSITION"] = position_;
+    std::vector<std::string> env_storage = build_env_strings(child_env);
+    std::vector<char*> cenvp;
+    cenvp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) cenvp.push_back(s.data());
+    cenvp.push_back(nullptr);
+    char* cargv[2] = {const_cast<char*>(hud_bin_.c_str()), nullptr};
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
     if (pipe2(in_pipe, O_CLOEXEC) != 0) {
@@ -160,19 +194,19 @@ void HudBridge::spawn_locked() {
         ::close(in_pipe[1]);
         ::close(out_pipe[0]);
         ::close(out_pipe[1]);
-        for (const auto& [k, v] : disp_env) setenv(k.c_str(), v.c_str(), 1);
-        setenv("DICTATION_HUD_POSITION", position_.c_str(), 1);
         // Reset signal dispositions to defaults for the child.
         for (int sig : {SIGUSR1, SIGUSR2, SIGTERM, SIGINT, SIGPIPE}) std::signal(sig, SIG_DFL);
 #ifdef SIGURG
         std::signal(SIGURG, SIG_DFL);
 #endif
-        execl(hud_bin_.c_str(), hud_bin_.c_str(), static_cast<char*>(nullptr));
+        execve(cargv[0], cargv, cenvp.data());
         _exit(127);
     }
     ::close(in_pipe[0]);
     ::close(out_pipe[1]);
     proc_pid_ = pid;
+    last_spawn_ts_ = Clock::now();
+    respawn_not_before_.reset();
     in_fd_ = in_pipe[1];
     fcntl(in_fd_, F_SETFL, fcntl(in_fd_, F_GETFL, 0) | O_NONBLOCK);
     int out_fd = out_pipe[0];
@@ -226,18 +260,43 @@ void HudBridge::dispatch_action_line(const std::string& line) {
 }
 
 void HudBridge::reader_loop(pid_t pid, int fd) {
+    constexpr size_t kMaxHudLineBytes = 64 * 1024;
     std::string buffer;
+    bool discarding_line = false;
     char chunk[4096];
     bool eof = false;
     while (!eof) {
         ssize_t n = ::read(fd, chunk, sizeof(chunk));
         if (n > 0) {
-            buffer.append(chunk, static_cast<size_t>(n));
-            size_t pos;
-            while ((pos = buffer.find('\n')) != std::string::npos) {
-                std::string line = trim(buffer.substr(0, pos));
-                buffer.erase(0, pos + 1);
-                if (!line.empty()) dispatch_action_line(line);
+            size_t start = 0;
+            const size_t nbytes = static_cast<size_t>(n);
+            for (size_t i = 0; i < nbytes; ++i) {
+                if (chunk[i] == '\n') {
+                    if (discarding_line) {
+                        discarding_line = false;
+                    } else {
+                        size_t seg_len = i - start;
+                        if (buffer.size() + seg_len <= kMaxHudLineBytes) {
+                            buffer.append(chunk + start, seg_len);
+                            std::string line = trim(buffer);
+                            if (!line.empty()) dispatch_action_line(line);
+                        } else {
+                            log_warn("Dropping oversized HUD stdout line");
+                        }
+                        buffer.clear();
+                    }
+                    start = i + 1;
+                }
+            }
+            if (!discarding_line && start < nbytes) {
+                size_t rem = nbytes - start;
+                if (buffer.size() + rem > kMaxHudLineBytes) {
+                    log_warn("Dropping oversized HUD stdout line");
+                    buffer.clear();
+                    discarding_line = true;
+                } else {
+                    buffer.append(chunk + start, rem);
+                }
             }
         } else if (n == 0) {
             eof = true;
@@ -247,7 +306,7 @@ void HudBridge::reader_loop(pid_t pid, int fd) {
             eof = true;
         }
     }
-    if (!trim(buffer).empty()) dispatch_action_line(trim(buffer));
+    if (!discarding_line && !trim(buffer).empty()) dispatch_action_line(trim(buffer));
     ::close(fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {
@@ -261,10 +320,17 @@ void HudBridge::reader_loop(pid_t pid, int fd) {
                                         expected_exits_.end());
     if (proc_pid_ == pid) {
         proc_pid_ = 0;
-        in_fd_ = -1;
+        if (in_fd_ >= 0) {
+            ::close(in_fd_);
+            in_fd_ = -1;
+        }
     }
     reader_exited_ = true;
     if (!closing_ && !expected) {
+        if (last_spawn_ts_.time_since_epoch().count() > 0 &&
+            (Clock::now() - last_spawn_ts_) >= std::chrono::seconds(5)) {
+            signal_respawns_ = 0;
+        }
         if ((rc == -SIGUSR1 || rc == -SIGUSR2
 #ifdef SIGURG
              || rc == -SIGURG
@@ -274,7 +340,10 @@ void HudBridge::reader_loop(pid_t pid, int fd) {
             signal_respawns_++;
             log_warn("Floating HUD interrupted by signal (rc=" + std::to_string(rc) +
                      "); respawning if visible");
-            if (last_payload_ && last_payload_->visible && can_spawn_) spawn_requested_ = true;
+            if (last_payload_ && last_payload_->visible && can_spawn_) {
+                spawn_requested_ = true;
+                respawn_not_before_ = Clock::now() + std::chrono::milliseconds(100);
+            }
         } else {
             log_warn("Floating HUD exited unexpectedly (rc=" + std::to_string(rc) +
                      "); falling back to desktop notifications");
@@ -310,8 +379,16 @@ void HudBridge::timer_loop() {
             continue;
         }
         if (spawn_requested_) {
-            spawn_requested_ = false;
-            if (!closing_ && can_spawn_ && proc_pid_ <= 0 && !reader_thread_.joinable()) {
+            if (closing_ || !can_spawn_ || proc_pid_ > 0) {
+                spawn_requested_ = false;
+                respawn_not_before_.reset();
+            } else if (!reader_thread_.joinable()) {
+                if (respawn_not_before_ && Clock::now() < *respawn_not_before_) {
+                    cv_.wait_until(lock, *respawn_not_before_);
+                    continue;
+                }
+                spawn_requested_ = false;
+                respawn_not_before_.reset();
                 spawn_locked();
                 continue;
             }
@@ -391,7 +468,6 @@ void HudBridge::update(bool visible, const std::string& state, const std::string
     if (visible) {
         idle_gen_++;
         idle_deadline_.reset();
-        signal_respawns_ = 0;
     }
     std::optional<std::string> raw_json;
     if (!last_payload_ || payload != *last_payload_) {
@@ -448,11 +524,20 @@ void HudBridge::close() {
     if (reader_to_join.joinable()) reader_to_join.join();
     if (stopped_pid > 0) {
         int status = 0;
+        bool reaped = false;
         // Give the child a moment to exit cleanly, then force it.
         for (int i = 0; i < 20; ++i) {
             pid_t w = waitpid(stopped_pid, &status, WNOHANG);
-            if (w == stopped_pid || (w < 0 && errno != EINTR)) break;
+            if (w == stopped_pid || (w < 0 && errno != EINTR)) {
+                reaped = true;
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        if (!reaped) {
+            kill(stopped_pid, SIGKILL);
+            while (waitpid(stopped_pid, &status, 0) < 0 && errno == EINTR) {
+            }
         }
     }
     std::error_code ec;

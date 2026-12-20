@@ -3,6 +3,7 @@
 #include "deckvox/common.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -33,8 +34,8 @@ struct SpeakerProfile {
     bool save(const fs::path& path, std::string* error = nullptr) const;
 };
 
-// Dynamically loads libsherpa-onnx-c-api.so (and its sibling libonnxruntime.so)
-// only when a voice profile/speaker model is actually used.
+// Dynamically loads libsherpa-onnx-c-api.so only when a voice profile/speaker
+// model is actually used.
 class SpeakerEmbeddingExtractor {
 public:
     SpeakerEmbeddingExtractor();
@@ -44,19 +45,27 @@ public:
 
     bool load(const fs::path& model_path, std::string* error = nullptr);
     void close();
-    bool loaded() const { return model_ != nullptr; }
-    int dim() const { return dim_; }
-    const std::string& library_path() const { return library_path_; }
+    bool loaded() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return model_ != nullptr;
+    }
+    int dim() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return dim_;
+    }
+    std::string library_path() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return library_path_;
+    }
 
     bool extract(const std::vector<float>& samples_16k, std::vector<float>* out,
                  std::string* error = nullptr);
 
 private:
-    void* lib_ = nullptr;
     void* model_ = nullptr;
     int dim_ = 0;
     std::string library_path_;
-    std::mutex mu_;
+    mutable std::mutex mu_;
     struct Api;
     std::unique_ptr<Api> api_;
 };

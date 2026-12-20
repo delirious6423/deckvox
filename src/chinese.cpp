@@ -16,8 +16,15 @@ namespace {
 #include "chinese_tables.inc"
 
 struct OpenccDict {
-    std::unordered_map<std::u32string, std::u32string> map;
+    std::vector<char32_t> key_storage;
+    std::unordered_map<std::u32string_view, std::u32string> map;
     size_t max_key_len = 1;
+
+    OpenccDict() = default;
+    OpenccDict(const OpenccDict&) = delete;
+    OpenccDict& operator=(const OpenccDict&) = delete;
+    OpenccDict(OpenccDict&&) noexcept = default;
+    OpenccDict& operator=(OpenccDict&&) noexcept = default;
 };
 
 std::u32string to_u32(std::string_view utf8) {
@@ -29,6 +36,7 @@ std::string from_u32(const std::u32string& s) {
     std::string out;
     out.reserve(s.size() * 3);
     for (char32_t cp : s) {
+        if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
         if (cp <= 0x7F) {
             out.push_back(static_cast<char>(cp));
         } else if (cp <= 0x7FF) {
@@ -49,8 +57,15 @@ std::string from_u32(const std::u32string& s) {
 }
 
 OpenccDict parse_dict(const char* const* chunks) {
+    struct Entry {
+        size_t key_offset = 0;
+        size_t key_len = 0;
+        std::u32string val;
+    };
+    std::vector<Entry> entries;
+    entries.reserve(4096);
     OpenccDict d;
-    d.map.reserve(4096);
+    d.key_storage.reserve(16384);
     for (size_t ci = 0; chunks[ci] != nullptr; ++ci) {
         const char* p = chunks[ci];
         while (*p) {
@@ -68,12 +83,19 @@ OpenccDict parse_dict(const char* const* chunks) {
                 if (space != std::string_view::npos) val_sv = val_sv.substr(0, space);
                 std::u32string val = to_u32(val_sv);
                 if (!key.empty() && !val.empty()) {
+                    size_t offset = d.key_storage.size();
+                    d.key_storage.insert(d.key_storage.end(), key.begin(), key.end());
                     d.max_key_len = std::max(d.max_key_len, key.size());
-                    d.map[std::move(key)] = std::move(val);
+                    entries.push_back({offset, key.size(), std::move(val)});
                 }
             }
             p = *line_end ? line_end + 1 : line_end;
         }
+    }
+    d.map.reserve(entries.size());
+    for (auto& e : entries) {
+        std::u32string_view key_sv(d.key_storage.data() + e.key_offset, e.key_len);
+        d.map[key_sv] = std::move(e.val);
     }
     return d;
 }
@@ -93,26 +115,31 @@ const OpenccData& opencc_data() {
     return data;
 }
 
-// Apply one dictionary using OpenCC's behavior: find the longest entry anywhere
-// in the current unmatched text (earliest on ties), replace it, then process
-// the left and right remainders with the same dictionary.
-std::u32string apply_dict(const std::u32string& input, const OpenccDict& dict) {
+// Apply one or more dictionaries in priority order using a single work stack.
+// Matches from an earlier dictionary are marked literal = false so later
+// dictionaries (e.g. characters after phrases) never re-convert them, preserving
+// identity/blocking phrase entries such as 北斗, 白术, 厚朴, 干戈, and 万俟.
+std::u32string apply_dicts(std::u32string_view input, const OpenccDict* const* dicts,
+                           size_t n_dicts) {
     struct Piece {
-        bool literal = false;
-        std::u32string text;
+        bool literal = true;
+        size_t dict_idx = 0;
+        std::u32string_view text;
     };
     std::u32string out;
+    out.reserve(input.size());
     std::vector<Piece> stack;
-    stack.push_back({true, input});
+    stack.push_back({true, 0, input});
     while (!stack.empty()) {
-        Piece piece = std::move(stack.back());
+        Piece piece = stack.back();
         stack.pop_back();
-        if (!piece.literal) {
-            out += piece.text;
+        if (piece.text.empty()) continue;
+        if (!piece.literal || piece.dict_idx >= n_dicts) {
+            out.append(piece.text);
             continue;
         }
-        const std::u32string& s = piece.text;
-        if (s.empty()) continue;
+        const OpenccDict& dict = *dicts[piece.dict_idx];
+        const std::u32string_view s = piece.text;
         const size_t max_len = std::min(dict.max_key_len, s.size());
         bool found = false;
         for (size_t len = max_len; len >= 1 && !found; --len) {
@@ -121,20 +148,32 @@ std::u32string apply_dict(const std::u32string& input, const OpenccDict& dict) {
                 if (it == dict.map.end()) continue;
                 found = true;
                 // Push in reverse output order: right remainder, replacement, left remainder.
-                if (i + len < s.size()) stack.push_back({true, s.substr(i + len)});
-                stack.push_back({false, it->second});
-                if (i > 0) stack.push_back({true, s.substr(0, i)});
+                if (i + len < s.size()) stack.push_back({true, piece.dict_idx, s.substr(i + len)});
+                stack.push_back({false, n_dicts, it->second});
+                if (i > 0) stack.push_back({true, piece.dict_idx, s.substr(0, i)});
                 break;
             }
         }
-        if (!found) out += s;
+        if (!found) {
+            if (piece.dict_idx + 1 < n_dicts) {
+                stack.push_back({true, piece.dict_idx + 1, s});
+            } else {
+                out.append(s);
+            }
+        }
     }
     return out;
 }
 
-std::u32string apply_group(const std::u32string& input, const OpenccDict& phrases,
+std::u32string apply_dict(std::u32string_view input, const OpenccDict& dict) {
+    const OpenccDict* dicts[1] = {&dict};
+    return apply_dicts(input, dicts, 1);
+}
+
+std::u32string apply_group(std::u32string_view input, const OpenccDict& phrases,
                            const OpenccDict& chars) {
-    return apply_dict(apply_dict(input, phrases), chars);
+    const OpenccDict* dicts[2] = {&phrases, &chars};
+    return apply_dicts(input, dicts, 2);
 }
 
 }  // namespace

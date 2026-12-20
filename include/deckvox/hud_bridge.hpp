@@ -2,6 +2,7 @@
 
 #include "deckvox/common.hpp"
 
+#include <atomic>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -45,14 +46,14 @@ public:
                 std::optional<int> rms = std::nullopt);
     void close();
 
-    bool enabled() const { return enabled_; }
+    bool enabled() const { return enabled_.load(); }
     const fs::path& state_path() const { return state_path_; }
 
 private:
     using Clock = std::chrono::steady_clock;
 
     fs::path state_path_;
-    bool enabled_ = true;
+    std::atomic<bool> enabled_{true};
     double idle_close_sec_ = 60.0;
     std::string position_ = "top";
     std::function<void(const std::string&)> on_action_;
@@ -63,6 +64,8 @@ private:
     bool reader_exited_ = false;
     bool spawn_requested_ = false;
     int signal_respawns_ = 0;
+    Clock::time_point last_spawn_ts_{};
+    std::optional<Clock::time_point> respawn_not_before_;
     int spawn_count_ = 0;
 
     mutable std::mutex mu_;

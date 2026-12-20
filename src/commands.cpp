@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -19,30 +20,61 @@ bool decode_utf8_at(const std::string& s, size_t pos, char32_t* cp, size_t* len)
     if (pos >= s.size()) return false;
     unsigned char c = static_cast<unsigned char>(s[pos]);
     if (c < 0x80) { *cp = c; *len = 1; return true; }
-    if ((c & 0xE0) == 0xC0 && pos + 1 < s.size()) {
-        *cp = ((c & 0x1Fu) << 6) | (static_cast<unsigned char>(s[pos + 1]) & 0x3Fu);
-        *len = 2;
-        return true;
+    if ((c & 0xE0) == 0xC0) {
+        if (pos + 1 < s.size()) {
+            unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            if ((c1 & 0xC0) == 0x80) {
+                char32_t v = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+                if (v >= 0x80) { *cp = v; *len = 2; return true; }
+            }
+        }
+        *cp = 0xFFFD;
+        *len = 1;
+        return false;
     }
-    if ((c & 0xF0) == 0xE0 && pos + 2 < s.size()) {
-        *cp = ((c & 0x0Fu) << 12) | ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 6) |
-              (static_cast<unsigned char>(s[pos + 2]) & 0x3Fu);
-        *len = 3;
-        return true;
+    if ((c & 0xF0) == 0xE0) {
+        if (pos + 2 < s.size()) {
+            unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80) {
+                char32_t v = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+                if (v >= 0x800 && !(v >= 0xD800 && v <= 0xDFFF)) {
+                    *cp = v;
+                    *len = 3;
+                    return true;
+                }
+            }
+        }
+        *cp = 0xFFFD;
+        *len = 1;
+        return false;
     }
-    if ((c & 0xF8) == 0xF0 && pos + 3 < s.size()) {
-        *cp = ((c & 0x07u) << 18) | ((static_cast<unsigned char>(s[pos + 1]) & 0x3Fu) << 12) |
-              ((static_cast<unsigned char>(s[pos + 2]) & 0x3Fu) << 6) |
-              (static_cast<unsigned char>(s[pos + 3]) & 0x3Fu);
-        *len = 4;
-        return true;
+    if ((c & 0xF8) == 0xF0) {
+        if (pos + 3 < s.size()) {
+            unsigned char c1 = static_cast<unsigned char>(s[pos + 1]);
+            unsigned char c2 = static_cast<unsigned char>(s[pos + 2]);
+            unsigned char c3 = static_cast<unsigned char>(s[pos + 3]);
+            if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80) {
+                char32_t v = ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) |
+                             ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+                if (v >= 0x10000 && v <= 0x10FFFF) {
+                    *cp = v;
+                    *len = 4;
+                    return true;
+                }
+            }
+        }
+        *cp = 0xFFFD;
+        *len = 1;
+        return false;
     }
-    *cp = c;
+    *cp = 0xFFFD;
     *len = 1;
-    return true;
+    return false;
 }
 
 std::string encode_utf8(char32_t cp) {
+    if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) cp = 0xFFFD;
     std::string out;
     if (cp < 0x80) out.push_back(static_cast<char>(cp));
     else if (cp < 0x800) {
@@ -135,12 +167,24 @@ bool is_en_trail_punct(char32_t c) {
     return c == '.' || c == ',' || c == '!' || c == '?' || c == ';' || c == ':' || is_cjk_punct(c);
 }
 
+bool is_cjk_bracket_or_punct(char32_t c) {
+    return (c >= 0x3008 && c <= 0x3011) ||  // 〈〉《》「」『』【】
+           (c >= 0x3014 && c <= 0x301B) ||  // 〔〕〖〗〘〙〚〛
+           (c >= 0x301D && c <= 0x301F) ||  // 〝〞〟
+           (c >= 0xFE59 && c <= 0xFE5E) ||  // ﹙﹚﹛﹜﹝﹞
+           (c >= 0xFF01 && c <= 0xFF0F) ||  // fullwidth punctuation incl. （）
+           (c >= 0xFF1A && c <= 0xFF20) ||  // fullwidth ：；＜＝＞？＠
+           (c >= 0xFF3B && c <= 0xFF40) ||  // ［＼］＾＿｀
+           (c >= 0xFF5B && c <= 0xFF65);    // ｛｜｝～｟｠｡｢｣､･
+}
+
 bool is_word_cp(char32_t c) {
     if (is_ascii_word_cp(c)) return true;
-    if (is_space_cp(c) || is_edge_punct(c) || is_cjk_punct(c)) return false;
+    if (is_space_cp(c) || is_edge_punct(c) || is_cjk_punct(c) || is_cjk_bracket_or_punct(c))
+        return false;
+    if (c == 0xFFFD || (c >= 0xD800 && c <= 0xDFFF)) return false;
     if (is_cjk_codepoint(c)) return true;
-    if (c >= 0x00C0 && !is_space_cp(c) && !is_edge_punct(c) && !is_cjk_punct(c) &&
-        c != 0x2014 && c != 0x2026 && c != 0x2013) {
+    if (c >= 0x00C0 && c != 0x2014 && c != 0x2026 && c != 0x2013) {
         return true;
     }
     return false;
@@ -382,7 +426,7 @@ bool parse_counted(const std::string& norm, VoiceAction* out) {
     };
     static const std::vector<Pattern> patterns = {
         {{"backspace", "退格", "删掉", "刪掉", "删除", "刪除", "删", "刪"},
-         {"times", "chars", "char", "characters", "character", "char", "次", "个字", "個字"}, false,
+         {"times", "chars", "char", "characters", "character", "次", "个字", "個字"}, false,
          "⌫ Backspace", "backspace", false, false},
         {{"delete last ", "delete ", "删掉", "刪掉", "删除", "刪除", "删", "刪"},
          {"words", "word", "个词", "個詞"}, true,
@@ -419,8 +463,7 @@ bool parse_counted(const std::string& norm, VoiceAction* out) {
             // A prefix ending in an ASCII word character must end at a word boundary
             // in the command form (e.g. "spaces" must not match "space").
             if (!pfx.empty() && is_ascii_word_cp(static_cast<unsigned char>(pfx.back()))) {
-                if (pfx.size() < norm.size() && is_word_cp(static_cast<unsigned char>(norm[pfx.size()])))
-                    continue;
+                if (!right_word_boundary(norm, pfx.size())) continue;
             }
             std::string rest = trim(norm.substr(pfx.size()));
             if (rest.empty()) continue;
@@ -440,7 +483,7 @@ bool parse_counted(const std::string& norm, VoiceAction* out) {
                            std::pair<const char*, const char*>{"down", "↓ Down"}}) {
         std::string pfx = ex.first;
         if (!starts_with_ci_at(norm, 0, pfx)) continue;
-        if (pfx.size() < norm.size() && is_word_cp(static_cast<unsigned char>(norm[pfx.size()]))) continue;
+        if (!right_word_boundary(norm, pfx.size())) continue;
         std::string rest = trim(norm.substr(pfx.size()));
         if (rest.empty()) continue;
         int count = 0;
@@ -694,7 +737,7 @@ std::string apply_zh_rules(std::string text) {
         {{"新段落"}, "\n\n", 1},
         {{"空兩行", "空两行"}, "\n\n", 1},
         {{"換一行", "换一行", "空一行", "換行", "换行"}, "\n", 1},
-        {{"驚嘆號", "惊叹号", "感嘆號", "感叹号"}, "！", 0},
+        {{"驚嘆號", "惊叹号", "感嘆號", "感叹号", "嘆號", "歎號", "叹号"}, "！", 0},
         {{"刪節號", "删节号", "省略號", "省略号"}, "……", 0},
         {{"破折號", "破折号"}, "——", 0},
         {{"左書名號", "左书名号"}, "《", 2},

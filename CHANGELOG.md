@@ -6,12 +6,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Added
-- Native OpenCC-compatible Chinese script conversion (`s2twp`, `s2tw`, `s2t`, `s2hk`, `t2s`) bundled as dictionary tables in `src/chinese_tables.inc` backed by `src/chinese.cpp`; Taiwan Traditional phrase conversion now works without Python/OpenCC runtime.
-- Optional personalized voice profile / speaker gate: `deckvox voice enroll|test|status`, CAM++ speaker embedding via pinned sherpa-onnx runtime/model, profile stored at `~/.config/deckvox/voice_profile.json`, and daemon-side background-speaker filtering before ASR.
-- `scripts/setup.sh` downloads pinned speaker runtime + speaker embedding model (`SETUP_SPEAKER=0` skips); config/env keys `speaker_model`, `voice_profile`, `voice_profile_threshold`; installer forwards matching `DICTATION_*` env vars.
-- Third-party attributions/license texts for OpenCC dictionaries, sherpa-onnx, ONNX Runtime, and 3D-Speaker CAM++.
-- Documentation refresh across README, CHANGELOG, THIRD_PARTY_LICENSES, setup/uninstall/installer script comments, and source/header docs for the native runtime, Chinese conversion, speaker-profile workflow, and release layout.
+_No unreleased changes yet._
 
 ## [0.4.0] - 2026-12-20
 
@@ -20,10 +15,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **ASR/VAD runtime switched to transcribe.cpp + ggml:** dynamically loads `libtranscribe.so` from the pinned transcribe.cpp v0.6.0 Linux x86_64 CPU/Vulkan asset. ASR defaults to **Cohere Transcribe 2.0 Nano GGUF Q6_K** (`cohere-transcribe-2.0-nano-Q6_K.gguf`), with Q8_0 and Q4_K_M selectable via config/env. VAD uses transcribe.cpp's Silero VAD C API with `silero-vad-v6.2-F32.gguf`.
 - **Native Wayland HUD only:** the C++ HUD speaks the Wayland wire protocol directly and dynamically loads Cairo/Pango, with no QML/fallback overlay. If Wayland is unavailable it logs a warning, disables the HUD, and uses desktop notifications. Idle HUD auto-close and signal-respawn handling are preserved, with respawns now reaped safely by the HUD bridge timer thread.
 - **Pinned downloads and native layout:** `scripts/setup.sh` downloads the transcribe.cpp runtime, Silero VAD GGUF, and chosen ASR GGUF into `<root>/lib` and `<root>/models` using staged downloads, byte-size checks, and SHA-256 verification (fail-closed, atomic rename). `scripts/install-user-service.sh` generates units for `<root>/bin/deckvox-server` and `<root>/bin/deckvox-daemon` using shell-only host/port validation (IPv6 normalization, CR/LF rejection, systemd `%` escaping, non-loopback API-token warning). `scripts/dictate-toggle.sh` structurally matches the native `deckvox-daemon`. `scripts/uninstall.sh` retains model/config purge options and adds optional release-only `--purge-binaries`.
-- **Build and CI:** CMake is the primary build (optional lightweight `Makefile`), with native tests and `DECKVOX_SANITIZE` for ASan/UBSan. CI builds/tests with GCC and Clang plus a sanitizer job. Release workflow builds Linux x86_64 CPU archives with `bin/`, `lib/`, `models/`, scripts, and licenses attached to GitHub Releases.
+- **Build and CI:** CMake is the primary build (optional lightweight `Makefile`), with native tests and `DECKVOX_SANITIZE` for ASan/UBSan. CI builds/tests with GCC and Clang plus a sanitizer job. Release workflow builds Linux x86_64 CPU archives with `bin/`, `lib/`, empty `models/`, scripts, licenses, and `SHA256SUMS` attached to GitHub Releases.
 - **Footprint:** lazy model load/unload and idle HUD/mic close remain, with active RAM target ~500–700 MB (Q6_K weights ~400–420 MB) and idle RAM ~20–40 MB.
 
 ### Added
+- Native OpenCC-compatible Chinese script conversion (`s2twp`, `s2tw`, `s2t`, `s2hk`, `t2s`) bundled as dictionary tables in `src/chinese_tables.inc` backed by `src/chinese.cpp`; Taiwan Traditional phrase conversion now works without Python/OpenCC runtime.
+- Optional personalized voice profile / speaker gate: `deckvox voice enroll|test|status`, CAM++ speaker embedding via pinned sherpa-onnx runtime/model, profile stored at `~/.config/deckvox/voice_profile.json`, and daemon-side background-speaker filtering before ASR.
+- `scripts/setup.sh` downloads pinned speaker runtime + speaker embedding model (`SETUP_SPEAKER=0` skips); config/env keys `speaker_model`, `voice_profile`, `voice_profile_threshold`; installer forwards matching `DICTATION_*` env vars.
+- Third-party attributions/license texts for OpenCC dictionaries, sherpa-onnx, ONNX Runtime, and 3D-Speaker CAM++.
+- Documentation refresh across README, CHANGELOG, THIRD_PARTY_LICENSES, setup/uninstall/installer script comments, and source/header docs for the native runtime, Chinese conversion, speaker-profile workflow, and release layout.
 - Native config validation and diagnostics retained: `deckvox config check` reports invalid values and unknown/misspelled keys; `deckvox doctor` checks models, tools, devices, permissions, services, server health/auth, and stale unit symlinks.
 - Native voice command/punctuation tables retained as C++ (`src/commands_tables.inc`) with `commands_test`-equivalent coverage in `tests/deckvox_tests.cpp` (313+ checks).
 - Native CLI commands: `health`, `load`, `unload`, `toggle`, `cancel`, `paste-last`, `history [--json]`, `transcribe`, `ptt`, `selftest`, `config check`, `doctor`; daemon diagnostics `--test-buttons` and `--test-vad`.

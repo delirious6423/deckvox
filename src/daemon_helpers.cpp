@@ -13,9 +13,11 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <fstream>
+#include <limits>
 #include <poll.h>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <sys/types.h>
@@ -23,9 +25,35 @@
 #include <thread>
 #include <unistd.h>
 
+extern char** environ;
+
 namespace deckvox {
 
 namespace {
+
+std::vector<std::string> build_env_strings(const std::map<std::string, std::string>& overrides) {
+    std::vector<std::string> out;
+    if (environ) {
+        for (char** p = environ; *p; ++p) {
+            std::string entry(*p);
+            size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                std::string key = entry.substr(0, eq);
+                if (overrides.count(key)) continue;
+            }
+            out.push_back(std::move(entry));
+        }
+    }
+    for (const auto& [k, v] : overrides) {
+        if (!k.empty()) out.push_back(k + "=" + v);
+    }
+    return out;
+}
+
+bool has_nonempty_env(const std::map<std::string, std::string>& m, const char* key) {
+    auto it = m.find(key);
+    return it != m.end() && !it->second.empty();
+}
 
 double cfg_double_clamped(const ConfigTable& t, const std::string& env, const std::string& key,
                           double def, double minv) {
@@ -111,7 +139,10 @@ std::pair<fs::path, bool> get_runtime_dir() {
         return {fs::path(made), true};
     }
     fs::path fallback = fs::path(base) / ("deckvox-" + std::to_string(getpid()));
-    mkdir_private(fallback);
+    if (!mkdir_private(fallback)) {
+        log_error("Failed to create private runtime directory: " + fallback.string());
+        throw std::runtime_error("cannot create private runtime directory: " + fallback.string());
+    }
     return {fallback, true};
 }
 
@@ -349,17 +380,19 @@ std::optional<std::string> x11_active_wm_class(const std::string& display) {
         unsigned char* prop = nullptr;
         int rc = x_prop(dpy, root, net_active, 0, 1, 0, 0, &actual_type, &actual_fmt, &nitems,
                         &bytes_after, &prop);
-        if (rc == 0 && prop && nitems > 0) {
+        if (rc == 0 && prop && actual_fmt == 32 && nitems >= 1) {
             unsigned long win_id = 0;
-            std::memcpy(&win_id, prop, std::min<size_t>(nitems * sizeof(unsigned long), sizeof(win_id)));
+            std::memcpy(&win_id, prop, sizeof(win_id));
             x_free(prop);
             if (win_id) {
                 unsigned char* prop2 = nullptr;
                 nitems = 0;
                 bytes_after = 0;
+                actual_type = 0;
+                actual_fmt = 0;
                 rc = x_prop(dpy, win_id, wm_class, 0, 64, 0, 0, &actual_type, &actual_fmt, &nitems,
                             &bytes_after, &prop2);
-                if (rc == 0 && prop2 && nitems > 0) {
+                if (rc == 0 && prop2 && actual_fmt == 8 && nitems > 0) {
                     std::string raw(reinterpret_cast<char*>(prop2), nitems);
                     x_free(prop2);
                     std::vector<std::string> parts;
@@ -398,7 +431,7 @@ std::optional<std::string> kwin_scripting_active_window_class(const std::string&
                      "var cls = w ? (w.resourceClass || w.resourceName || \"\") : \"\";\n"
                      "print(\"" + marker + "\" + cls);\n";
     char tmpl[] = "/tmp/deckvox_kwin_XXXXXX";
-    int tfd = mkstemp(tmpl);
+    int tfd = mkostemp(tmpl, O_CLOEXEC);
     if (tfd < 0) return std::nullopt;
     std::string js_path = tmpl;
     {
@@ -548,6 +581,9 @@ void put_u32(std::vector<uint8_t>& b, uint32_t v) {
 }  // namespace
 
 fs::path write_pcm16_wav(const fs::path& path, const float* samples, size_t n, int sample_rate) {
+    if (n > (static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 36) / 2) {
+        return {};
+    }
     std::error_code ec;
     if (path.has_parent_path()) fs::create_directories(path.parent_path(), ec);
     std::vector<uint8_t> bytes;
@@ -570,21 +606,44 @@ fs::path write_pcm16_wav(const fs::path& path, const float* samples, size_t n, i
         int16_t s = static_cast<int16_t>(std::lround(v * 32767.0));
         put_u16(bytes, static_cast<uint16_t>(s));
     }
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    if (!out) return {};
-    out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!out) return {};
-    chmod(path.c_str(), 0600);
+    int fd = ::open(path.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_CLOEXEC, 0600);
+    if (fd < 0) return {};
+    size_t off = 0;
+    while (off < bytes.size()) {
+        ssize_t w = ::write(fd, bytes.data() + off, bytes.size() - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            ::close(fd);
+            return {};
+        }
+        off += static_cast<size_t>(w);
+    }
+    if (::close(fd) != 0) return {};
     return path;
 }
 
 bool read_wav_mono_16k(const fs::path& path, std::vector<float>* out, std::string* error) {
+    constexpr size_t kMaxWavBytes = 256ULL * 1024 * 1024;
     std::ifstream in(path, std::ios::binary);
     if (!in) {
         if (error) *error = "cannot open WAV: " + path.string();
         return false;
     }
-    std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::vector<uint8_t> data;
+    {
+        char buf[65536];
+        while (in) {
+            in.read(buf, sizeof(buf));
+            std::streamsize got = in.gcount();
+            if (got <= 0) break;
+            if (static_cast<size_t>(got) > kMaxWavBytes - data.size()) {
+                if (error) *error = "WAV file exceeds maximum size (256 MB)";
+                return false;
+            }
+            data.insert(data.end(), reinterpret_cast<const uint8_t*>(buf),
+                        reinterpret_cast<const uint8_t*>(buf) + got);
+        }
+    }
     if (data.size() < 44 || std::memcmp(data.data(), "RIFF", 4) != 0 ||
         std::memcmp(data.data() + 8, "WAVE", 4) != 0) {
         if (error) *error = "not a RIFF/WAVE file";
@@ -599,21 +658,35 @@ bool read_wav_mono_16k(const fs::path& path, std::vector<float>* out, std::strin
     uint32_t rate = 0;
     size_t pos = 12;
     size_t data_off = 0, data_len = 0;
-    while (pos + 8 <= data.size()) {
-        uint32_t chunk_len = rd32(pos + 4);
-        if (std::memcmp(data.data() + pos, "fmt ", 4) == 0 && pos + 8 + 16 <= data.size()) {
-            format = rd16(pos + 8);
-            channels = rd16(pos + 10);
-            rate = rd32(pos + 12);
-            bits = rd16(pos + 22);
+    bool have_fmt = false, have_data = false;
+    while (pos <= data.size() && data.size() - pos >= 8) {
+        size_t chunk_len = static_cast<size_t>(rd32(pos + 4));
+        size_t payload_off = pos + 8;
+        size_t avail = data.size() - payload_off;
+        if (chunk_len > avail) break;
+        if (std::memcmp(data.data() + pos, "fmt ", 4) == 0) {
+            if (chunk_len < 16) {
+                if (error) *error = "invalid WAV fmt chunk size";
+                return false;
+            }
+            format = rd16(payload_off);
+            channels = rd16(payload_off + 2);
+            rate = rd32(payload_off + 4);
+            bits = rd16(payload_off + 14);
+            have_fmt = true;
         } else if (std::memcmp(data.data() + pos, "data", 4) == 0) {
-            data_off = pos + 8;
-            data_len = std::min<size_t>(chunk_len, data.size() - data_off);
-            break;
+            data_off = payload_off;
+            data_len = chunk_len;
+            have_data = true;
         }
-        pos += 8 + chunk_len + (chunk_len & 1);
+        if (have_fmt && have_data) break;
+        size_t pad = chunk_len & 1;
+        if (chunk_len > avail - pad) break;
+        size_t step = 8 + chunk_len + pad;
+        if (step > data.size() - pos) break;
+        pos += step;
     }
-    if (!data_off || !channels || !rate) {
+    if (!have_fmt || !have_data || !channels || !rate) {
         if (error) *error = "missing WAV fmt/data chunk";
         return false;
     }
@@ -623,7 +696,7 @@ bool read_wav_mono_16k(const fs::path& path, std::vector<float>* out, std::strin
     }
     out->clear();
     if (format == 1 && bits == 16) {
-        size_t frames = data_len / (channels * 2);
+        size_t frames = data_len / (static_cast<size_t>(channels) * 2);
         out->reserve(frames);
         const uint8_t* p = data.data() + data_off;
         for (size_t i = 0; i < frames; ++i) {
@@ -638,7 +711,7 @@ bool read_wav_mono_16k(const fs::path& path, std::vector<float>* out, std::strin
         return true;
     }
     if (format == 3 && bits == 32) {
-        size_t frames = data_len / (channels * 4);
+        size_t frames = data_len / (static_cast<size_t>(channels) * 4);
         out->reserve(frames);
         const uint8_t* p = data.data() + data_off;
         for (size_t i = 0; i < frames; ++i) {
@@ -646,6 +719,10 @@ bool read_wav_mono_16k(const fs::path& path, std::vector<float>* out, std::strin
             for (uint16_t c = 0; c < channels; ++c) {
                 float f = 0.0f;
                 std::memcpy(&f, p, sizeof(float));
+                if (!std::isfinite(f)) {
+                    if (error) *error = "WAV contains non-finite float sample";
+                    return false;
+                }
                 sum += f;
                 p += 4;
             }
@@ -688,10 +765,10 @@ std::pair<std::string, std::string> stitch_transcript_pair(const std::string& pr
     if (!gap_sec || *gap_sec >= sentence_pause_sec) return {prev_text, next_text};
     if (ends_with(prev_text, ".") && !ends_with(prev_text, "..")) {
         std::string new_prev = prev_text.substr(0, prev_text.size() - 1);
-        new_prev = trim(new_prev);
         // Preserve leading spacing semantics of rstrip only.
         while (!new_prev.empty() && (new_prev.back() == ' ' || new_prev.back() == '\t' ||
-                                     new_prev.back() == '\r' || new_prev.back() == '\n')) {
+                                     new_prev.back() == '\r' || new_prev.back() == '\n' ||
+                                     new_prev.back() == '\f' || new_prev.back() == '\v')) {
             new_prev.pop_back();
         }
         std::string new_next = lowercase_continuation ? utf8_lower_first_word(next_text) : next_text;
@@ -763,12 +840,6 @@ std::string format_preview_text(const std::string& raw, int max_chars) {
 std::string apply_vocabulary_aliases(const std::string& text,
                                      const std::map<std::string, std::string>& vocab) {
     if (text.empty() || vocab.empty()) return text;
-    std::vector<std::string> keys;
-    keys.reserve(vocab.size());
-    for (const auto& [k, _] : vocab)
-        if (!k.empty()) keys.push_back(k);
-    std::stable_sort(keys.begin(), keys.end(),
-                     [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
     auto ascii_lower = [](unsigned char c) {
         return (c >= 'A' && c <= 'Z') ? static_cast<unsigned char>(c - 'A' + 'a') : c;
     };
@@ -778,48 +849,63 @@ std::string apply_vocabulary_aliases(const std::string& text,
     auto is_ascii_alnum = [](unsigned char c) {
         return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
     };
-    std::string out = text;
-    for (const auto& src : keys) {
-        const std::string& dst = vocab.at(src);
+    struct AliasEntry {
+        std::string src;
+        std::string dst;
+        bool ascii_word;
+    };
+    std::vector<AliasEntry> entries;
+    entries.reserve(vocab.size());
+    for (const auto& [k, v] : vocab) {
+        if (k.empty()) continue;
         bool all_ascii = true;
-        for (unsigned char c : src)
+        for (unsigned char c : k) {
             if (c >= 128) {
                 all_ascii = false;
                 break;
             }
-        bool ascii_word = all_ascii && !src.empty() &&
-                          (is_ascii_alnum(static_cast<unsigned char>(src.front())) ||
-                           is_ascii_alnum(static_cast<unsigned char>(src.back())));
-        std::string next;
-        next.reserve(out.size());
-        size_t i = 0;
-        while (i < out.size()) {
-            bool match = false;
-            if (i + src.size() <= out.size()) {
-                match = true;
-                for (size_t j = 0; j < src.size(); ++j) {
-                    if (ascii_lower(static_cast<unsigned char>(out[i + j])) !=
-                        ascii_lower(static_cast<unsigned char>(src[j]))) {
-                        match = false;
-                        break;
-                    }
-                }
-                if (match && ascii_word) {
-                    if (i > 0 && is_ascii_word_char(static_cast<unsigned char>(out[i - 1]))) match = false;
-                    size_t after = i + src.size();
-                    if (after < out.size() && is_ascii_word_char(static_cast<unsigned char>(out[after])))
-                        match = false;
+        }
+        bool ascii_word = all_ascii &&
+                          (is_ascii_alnum(static_cast<unsigned char>(k.front())) ||
+                           is_ascii_alnum(static_cast<unsigned char>(k.back())));
+        entries.push_back({k, v, ascii_word});
+    }
+    if (entries.empty()) return text;
+    std::stable_sort(entries.begin(), entries.end(),
+                     [](const AliasEntry& a, const AliasEntry& b) { return a.src.size() > b.src.size(); });
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    while (i < text.size()) {
+        const AliasEntry* matched = nullptr;
+        for (const auto& entry : entries) {
+            if (i + entry.src.size() > text.size()) continue;
+            bool ok = true;
+            for (size_t j = 0; j < entry.src.size(); ++j) {
+                if (ascii_lower(static_cast<unsigned char>(text[i + j])) !=
+                    ascii_lower(static_cast<unsigned char>(entry.src[j]))) {
+                    ok = false;
+                    break;
                 }
             }
-            if (match) {
-                next += dst;
-                i += src.size();
-            } else {
-                next.push_back(out[i]);
-                ++i;
+            if (ok && entry.ascii_word) {
+                if (i > 0 && is_ascii_word_char(static_cast<unsigned char>(text[i - 1]))) ok = false;
+                size_t after = i + entry.src.size();
+                if (after < text.size() && is_ascii_word_char(static_cast<unsigned char>(text[after])))
+                    ok = false;
+            }
+            if (ok) {
+                matched = &entry;
+                break;
             }
         }
-        out = std::move(next);
+        if (matched) {
+            out += matched->dst;
+            i += matched->src.size();
+        } else {
+            out.push_back(text[i]);
+            ++i;
+        }
     }
     return out;
 }
@@ -910,8 +996,9 @@ std::optional<std::string> find_deck_hidraw() {
         }
         std::sort(links.begin(), links.end());
         for (const auto& link : links) {
-            fs::path real = fs::read_symlink(link, ec);
-            if (!ec && fs::exists(real, ec)) return real.string();
+            std::error_code lec;
+            fs::path real = fs::canonical(link, lec);
+            if (!lec && fs::exists(real, lec)) return real.string();
         }
     }
     return std::nullopt;
@@ -953,7 +1040,7 @@ UInputPasteKeyboard::~UInputPasteKeyboard() { close(); }
 
 bool UInputPasteKeyboard::open() {
     if (fd_ >= 0) return true;
-    int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK);
+    int fd = ::open("/dev/uinput", O_WRONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         available_ = false;
         log_warn(std::string("/dev/uinput init failed (") + std::strerror(errno) + "); clipboard-only mode");
@@ -1073,10 +1160,25 @@ CommandResult run_helper_command(const std::vector<std::string>& argv, const std
                                  bool capture_stdout) {
     CommandResult res;
     if (argv.empty()) return res;
+    std::string exec_path = argv[0];
+    if (exec_path.find('/') == std::string::npos) {
+        auto resolved = which(exec_path);
+        if (!resolved) return res;
+        exec_path = *resolved;
+    }
+    std::vector<char*> cargv;
+    cargv.reserve(argv.size() + 1);
+    for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+    std::vector<std::string> env_storage = build_env_strings(env);
+    std::vector<char*> cenvp;
+    cenvp.reserve(env_storage.size() + 1);
+    for (auto& s : env_storage) cenvp.push_back(s.data());
+    cenvp.push_back(nullptr);
     int in_pipe[2] = {-1, -1};
     int out_pipe[2] = {-1, -1};
-    if (pipe(in_pipe) != 0) return res;
-    if (capture_stdout && pipe(out_pipe) != 0) {
+    if (pipe2(in_pipe, O_CLOEXEC) != 0) return res;
+    if (capture_stdout && pipe2(out_pipe, O_CLOEXEC) != 0) {
         close(in_pipe[0]);
         close(in_pipe[1]);
         return res;
@@ -1097,13 +1199,13 @@ CommandResult run_helper_command(const std::vector<std::string>& argv, const std
         if (capture_stdout) {
             dup2(out_pipe[1], STDOUT_FILENO);
         } else {
-            int devnull = open("/dev/null", O_WRONLY);
+            int devnull = open("/dev/null", O_WRONLY | O_CLOEXEC);
             if (devnull >= 0) {
                 dup2(devnull, STDOUT_FILENO);
                 close(devnull);
             }
         }
-        int devnull_err = open("/dev/null", O_WRONLY);
+        int devnull_err = open("/dev/null", O_WRONLY | O_CLOEXEC);
         if (devnull_err >= 0) {
             dup2(devnull_err, STDERR_FILENO);
             close(devnull_err);
@@ -1114,11 +1216,7 @@ CommandResult run_helper_command(const std::vector<std::string>& argv, const std
             close(out_pipe[0]);
             close(out_pipe[1]);
         }
-        for (const auto& [k, v] : env) setenv(k.c_str(), v.c_str(), 1);
-        std::vector<char*> cargv;
-        for (const auto& a : argv) cargv.push_back(const_cast<char*>(a.c_str()));
-        cargv.push_back(nullptr);
-        execvp(cargv[0], cargv.data());
+        execve(exec_path.c_str(), cargv.data(), cenvp.data());
         _exit(127);
     }
     res.ran = true;
@@ -1247,7 +1345,7 @@ std::optional<ClipboardSnapshot> ClipboardBackend::snapshot() {
                                                           "image/bmp", "text/uri-list"};
     constexpr size_t kMaxBinaryClipBytes = 8 * 1024 * 1024;
     auto envd = env();
-    if (wl_paste_ && !envd["WAYLAND_DISPLAY"].empty()) {
+    if (wl_paste_ && has_nonempty_env(envd, "WAYLAND_DISPLAY")) {
         auto types_proc = run_helper_command({*wl_paste_, "--list-types"}, {}, envd);
         if (types_proc.status == 0) {
             std::string stdout_text(types_proc.out.begin(), types_proc.out.end());
@@ -1282,7 +1380,7 @@ std::optional<ClipboardSnapshot> ClipboardBackend::snapshot() {
             }
         }
     }
-    if (xclip_ && !envd["DISPLAY"].empty()) {
+    if (xclip_ && has_nonempty_env(envd, "DISPLAY")) {
         auto tgt = run_helper_command({*xclip_, "-selection", "clipboard", "-t", "TARGETS", "-o"}, {}, envd);
         if (tgt.status == 0) {
             std::set<std::string> targets;
@@ -1324,11 +1422,11 @@ bool ClipboardBackend::restore(const std::optional<ClipboardSnapshot>& snap) {
 bool ClipboardBackend::set_binary(const std::string& mime, const std::vector<uint8_t>& data) {
     if (data.empty()) return false;
     auto envd = env();
-    if (wl_copy_ && !envd["WAYLAND_DISPLAY"].empty()) {
+    if (wl_copy_ && has_nonempty_env(envd, "WAYLAND_DISPLAY")) {
         auto r = run_helper_command({*wl_copy_, "--type", mime}, data, envd, 2.0, false);
         if (r.status == 0) return true;
     }
-    if (xclip_ && !envd["DISPLAY"].empty()) {
+    if (xclip_ && has_nonempty_env(envd, "DISPLAY")) {
         auto r = run_helper_command({*xclip_, "-selection", "clipboard", "-t", mime, "-i"}, data, envd, 2.0,
                                     false);
         if (r.status == 0) return true;
@@ -1338,7 +1436,7 @@ bool ClipboardBackend::set_binary(const std::string& mime, const std::vector<uin
 
 std::optional<std::string> ClipboardBackend::get_text_if_plain() {
     auto envd = env();
-    if (wl_paste_ && !envd["WAYLAND_DISPLAY"].empty()) {
+    if (wl_paste_ && has_nonempty_env(envd, "WAYLAND_DISPLAY")) {
         auto types_proc = run_helper_command({*wl_paste_, "--list-types"}, {}, envd);
         if (types_proc.status == 0) {
             std::string stdout_text(types_proc.out.begin(), types_proc.out.end());
@@ -1359,11 +1457,11 @@ std::optional<std::string> ClipboardBackend::get_text_if_plain() {
             if (!text.empty()) return text;  // Treat empty clipboard text as unavailable.
         }
     }
-    if (xclip_ && !envd["DISPLAY"].empty()) {
+    if (xclip_ && has_nonempty_env(envd, "DISPLAY")) {
         auto proc = run_helper_command({*xclip_, "-selection", "clipboard", "-o"}, {}, envd);
         if (proc.status == 0 && !proc.out.empty()) return std::string(proc.out.begin(), proc.out.end());
     }
-    if (xsel_ && !envd["DISPLAY"].empty()) {
+    if (xsel_ && has_nonempty_env(envd, "DISPLAY")) {
         auto proc = run_helper_command({*xsel_, "--clipboard", "--output"}, {}, envd);
         if (proc.status == 0 && !proc.out.empty()) return std::string(proc.out.begin(), proc.out.end());
     }
@@ -1373,7 +1471,7 @@ std::optional<std::string> ClipboardBackend::get_text_if_plain() {
 bool ClipboardBackend::set_text(const std::string& text) {
     auto envd = env();
     std::vector<uint8_t> bytes(text.begin(), text.end());
-    if (wl_copy_ && !envd["WAYLAND_DISPLAY"].empty()) {
+    if (wl_copy_ && has_nonempty_env(envd, "WAYLAND_DISPLAY")) {
         auto r = run_helper_command({*wl_copy_, "--"}, bytes, envd, 2.0, false);
         if (r.status == 0) return true;
     }
@@ -1384,16 +1482,16 @@ bool ClipboardBackend::set_text(const std::string& text) {
             {}, dbus_env(), 2.0, false);
         if (r.status == 0) return true;
     }
-    if (qdbus_) {
+    if (qdbus_ && !starts_with(text, "-")) {
         auto r = run_helper_command({*qdbus_, "org.kde.klipper", "/klipper", "setClipboardContents", text}, {},
                                     dbus_env(), 2.0, false);
         if (r.status == 0) return true;
     }
-    if (xclip_ && !envd["DISPLAY"].empty()) {
+    if (xclip_ && has_nonempty_env(envd, "DISPLAY")) {
         auto r = run_helper_command({*xclip_, "-selection", "clipboard", "-i"}, bytes, envd, 2.0, false);
         if (r.status == 0) return true;
     }
-    if (xsel_ && !envd["DISPLAY"].empty()) {
+    if (xsel_ && has_nonempty_env(envd, "DISPLAY")) {
         auto r = run_helper_command({*xsel_, "--clipboard", "--input"}, bytes, envd, 2.0, false);
         if (r.status == 0) return true;
     }

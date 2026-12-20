@@ -582,9 +582,11 @@ public:
         int in_fd = STDIN_FILENO;
         int flags = fcntl(in_fd, F_GETFL, 0);
         if (flags >= 0) fcntl(in_fd, F_SETFL, flags | O_NONBLOCK);
+        constexpr size_t kMaxHudLineBytes = 64 * 1024;
         std::string in_buf;
+        bool discarding_line = false;
         auto next_pulse = std::chrono::steady_clock::now();
-        while (!closed_ && !stop_requested_) {
+        while (!closed_ && !stop_requested_.load()) {
             bool show_rms = rms_level_ >= 0 && (state_ == "listening" || state_ == "speaking");
             bool pulsing = visible_ && is_pulsing_state(state_) && !show_rms;
             int timeout_ms = 200;
@@ -605,6 +607,10 @@ public:
                 nfds = 2;
             }
             int pr = poll(fds, static_cast<nfds_t>(nfds), timeout_ms);
+            if (pr < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
             if (pr > 0) {
                 if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
                     read_events();
@@ -621,7 +627,7 @@ public:
                     ssize_t n = ::read(in_fd, chunk, sizeof(chunk));
                     if (n <= 0) {
                         if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
-                            if (!trim(in_buf).empty()) {
+                            if (!discarding_line && !trim(in_buf).empty()) {
                                 try {
                                     json parsed = json::parse(in_buf);
                                     if (parsed.is_object()) apply_state(parsed);
@@ -632,17 +638,37 @@ public:
                             break;
                         }
                     } else {
-                        in_buf.append(chunk, static_cast<size_t>(n));
-                        size_t pos;
                         std::optional<json> latest;
-                        while ((pos = in_buf.find('\n')) != std::string::npos) {
-                            std::string line = in_buf.substr(0, pos);
-                            in_buf.erase(0, pos + 1);
-                            if (trim(line).empty()) continue;
-                            try {
-                                json parsed = json::parse(line);
-                                if (parsed.is_object()) latest = parsed;
-                            } catch (const std::exception&) {
+                        size_t start = 0;
+                        const size_t nbytes = static_cast<size_t>(n);
+                        for (size_t i = 0; i < nbytes; ++i) {
+                            if (chunk[i] == '\n') {
+                                if (discarding_line) {
+                                    discarding_line = false;
+                                } else {
+                                    size_t seg_len = i - start;
+                                    if (in_buf.size() + seg_len <= kMaxHudLineBytes) {
+                                        in_buf.append(chunk + start, seg_len);
+                                        if (!trim(in_buf).empty()) {
+                                            try {
+                                                json parsed = json::parse(in_buf);
+                                                if (parsed.is_object()) latest = parsed;
+                                            } catch (const std::exception&) {
+                                            }
+                                        }
+                                    }
+                                    in_buf.clear();
+                                }
+                                start = i + 1;
+                            }
+                        }
+                        if (!discarding_line && start < nbytes) {
+                            size_t rem = nbytes - start;
+                            if (in_buf.size() + rem > kMaxHudLineBytes) {
+                                in_buf.clear();
+                                discarding_line = true;
+                            } else {
+                                in_buf.append(chunk + start, rem);
                             }
                         }
                         if (latest) {
@@ -661,7 +687,7 @@ public:
         return 0;
     }
 
-    void request_stop() { stop_requested_ = true; }
+    void request_stop() { stop_requested_.store(true); }
 
 private:
     CairoApi gfx_;
@@ -684,7 +710,7 @@ private:
     uint32_t layer_surface_id_ = 0;
     bool configured_ = false;
     bool closed_ = false;
-    bool stop_requested_ = false;
+    std::atomic<bool> stop_requested_{false};
     bool stdin_eof_ = false;
     std::string position_ = "top";
     std::string mapped_position_ = "top";
@@ -736,23 +762,39 @@ private:
     void send_with_fd(uint32_t obj_id, uint16_t opcode, const std::string& payload, int fd) {
         if (sock_ < 0) return;
         std::string msg = pack_msg(obj_id, opcode, payload);
-        struct msghdr mh {};
-        struct iovec iov {};
-        iov.iov_base = msg.data();
-        iov.iov_len = msg.size();
-        mh.msg_iov = &iov;
-        mh.msg_iovlen = 1;
+        size_t off = 0;
+        bool sent_fd = false;
         char cbuf[CMSG_SPACE(sizeof(int))];
         std::memset(cbuf, 0, sizeof(cbuf));
-        mh.msg_control = cbuf;
-        mh.msg_controllen = sizeof(cbuf);
-        struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
-        cm->cmsg_level = SOL_SOCKET;
-        cm->cmsg_type = SCM_RIGHTS;
-        cm->cmsg_len = CMSG_LEN(sizeof(int));
-        std::memcpy(CMSG_DATA(cm), &fd, sizeof(int));
-        ssize_t n = ::sendmsg(sock_, &mh, MSG_NOSIGNAL);
-        if (n < 0) closed_ = true;
+        while (off < msg.size()) {
+            struct msghdr mh {};
+            struct iovec iov {};
+            iov.iov_base = msg.data() + off;
+            iov.iov_len = msg.size() - off;
+            mh.msg_iov = &iov;
+            mh.msg_iovlen = 1;
+            if (!sent_fd) {
+                mh.msg_control = cbuf;
+                mh.msg_controllen = sizeof(cbuf);
+                struct cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+                cm->cmsg_level = SOL_SOCKET;
+                cm->cmsg_type = SCM_RIGHTS;
+                cm->cmsg_len = CMSG_LEN(sizeof(int));
+                std::memcpy(CMSG_DATA(cm), &fd, sizeof(int));
+            }
+            ssize_t n = ::sendmsg(sock_, &mh, MSG_NOSIGNAL);
+            if (n < 0) {
+                if (errno == EINTR) continue;
+                closed_ = true;
+                return;
+            }
+            if (n == 0) {
+                closed_ = true;
+                return;
+            }
+            sent_fd = true;
+            off += static_cast<size_t>(n);
+        }
     }
 
     void read_events() {
@@ -853,12 +895,14 @@ private:
             const uint8_t* p = reinterpret_cast<const uint8_t*>(ev.payload.data());
             uint32_t name = get_u32(p);
             uint32_t slen = get_u32(p + 4);
-            size_t ver_off = 8 + ((slen + 3) & ~3u);
-            if (slen == 0 || ver_off + 4 > ev.payload.size()) return;
-            size_t iface_len = slen > 0 ? slen - 1 : 0;
-            if (8 + iface_len > ev.payload.size()) return;
+            size_t avail = ev.payload.size() - 8;
+            if (slen == 0 || static_cast<size_t>(slen) > avail) return;
+            size_t padded = (static_cast<size_t>(slen) + 3u) & ~size_t{3u};
+            if (padded > avail || avail - padded < 4) return;
+            size_t ver_off = 8 + padded;
+            size_t iface_len = static_cast<size_t>(slen) - 1;
             std::string iface = ev.payload.substr(8, iface_len);
-            uint32_t ver = get_u32(reinterpret_cast<const uint8_t*>(ev.payload.data()) + ver_off);
+            uint32_t ver = get_u32(p + ver_off);
             globals_[iface] = {name, ver};
             return;
         }
@@ -901,7 +945,7 @@ private:
             const uint8_t* p = reinterpret_cast<const uint8_t*>(ev.payload.data());
             if (ev.op == 0 && ev.payload.size() >= 16) {
                 uint32_t surf = get_u32(p + 4);
-                pointer_in_surface_ = surf == surface_id_;
+                pointer_in_surface_ = surface_id_ != 0 && surf == surface_id_;
                 pointer_x_ = get_i32(p + 8) / 256.0;
                 pointer_y_ = get_i32(p + 12) / 256.0;
                 update_hover();
@@ -928,7 +972,7 @@ private:
         if (ev.obj == touch_id_ && touch_id_ != 0 && ev.op == 0 && ev.payload.size() >= 24) {
             const uint8_t* p = reinterpret_cast<const uint8_t*>(ev.payload.data());
             uint32_t surf = get_u32(p + 8);
-            if (surf == surface_id_) {
+            if (surface_id_ != 0 && surf == surface_id_) {
                 double tx = get_i32(p + 16) / 256.0;
                 double ty = get_i32(p + 20) / 256.0;
                 if (can_clear_ && point_in_padded(clear_btn_rect_, tx, ty)) {
@@ -1309,7 +1353,10 @@ private:
                 if (v >= INT32_MIN && v <= INT32_MAX) rms_level_ = static_cast<int>(v);
             } else if (rv.is_number_float() && !rv.is_boolean()) {
                 double v = rv.get<double>();
-                if (std::isfinite(v)) rms_level_ = static_cast<int>(v);
+                if (std::isfinite(v) && v >= static_cast<double>(INT32_MIN) &&
+                    v <= static_cast<double>(INT32_MAX)) {
+                    rms_level_ = static_cast<int>(v);
+                }
             }
         }
         std::string pos = lower(trim(get_str("position", "")));

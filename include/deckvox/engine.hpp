@@ -59,18 +59,18 @@ public:
     Engine(const Engine&) = delete;
     Engine& operator=(const Engine&) = delete;
 
-    void set_model_path(std::string path) { model_path_ = std::move(path); }
-    const std::string& model_path() const { return model_path_; }
-    bool library_available() const { return lib_ != nullptr; }
-    std::string library_path() const { return lib_path_; }
-    std::string library_error() const { return lib_error_; }
+    void set_model_path(std::string path);
+    std::string model_path() const;
+    bool library_available() const;
+    std::string library_path() const;
+    std::string library_error() const;
 
     // Load model weights into memory. Thread-safe. Returns false and fills error on failure.
     bool load(std::string* error = nullptr);
     void unload();
     bool loaded() const;
-    double last_load_seconds() const { return last_load_seconds_; }
-    const std::string& backend_name() const { return backend_; }
+    double last_load_seconds() const;
+    std::string backend_name() const;
 
     // Transcribe 16 kHz mono float32 PCM. Serialized internally.
     bool transcribe(const std::vector<float>& samples, const std::string& language,

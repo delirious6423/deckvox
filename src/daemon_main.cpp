@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
 #include <map>
@@ -123,15 +124,18 @@ int main(int argc, char** argv) {
                     std::cerr << ")\n";
                     return 2;
                 }
-            } else if (std::find(valid_modes().begin(), valid_modes().end(), *v) ==
-                       valid_modes().end()) {
-                std::cerr << "error: invalid choice for --mode: '" << *v << "' (choose from ";
-                for (size_t idx = 0; idx < valid_modes().size(); ++idx) {
-                    if (idx) std::cerr << ", ";
-                    std::cerr << valid_modes()[idx];
+            } else {
+                *v = lower(*v);
+                if (std::find(valid_modes().begin(), valid_modes().end(), *v) ==
+                    valid_modes().end()) {
+                    std::cerr << "error: invalid choice for --mode: '" << *v << "' (choose from ";
+                    for (size_t idx = 0; idx < valid_modes().size(); ++idx) {
+                        if (idx) std::cerr << ", ";
+                        std::cerr << valid_modes()[idx];
+                    }
+                    std::cerr << ")\n";
+                    return 2;
                 }
-                std::cerr << ")\n";
-                return 2;
             }
             overrides[key] = *v;
             continue;
@@ -154,7 +158,9 @@ int main(int argc, char** argv) {
             try {
                 size_t used = 0;
                 double secs = std::stod(*v, &used);
-                if (used != v->size() || !(secs >= 0.0)) throw std::invalid_argument("bad");
+                if (used != v->size() || !std::isfinite(secs) || !(secs > 0.0)) {
+                    throw std::invalid_argument("bad");
+                }
                 test_buttons = secs;
             } catch (...) {
                 std::cerr << "error: invalid --test-buttons value: " << *v << "\n";
@@ -173,7 +179,7 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if (test_buttons && *test_buttons > 0) {
+    if (test_buttons) {
         return daemon_test_buttons(*test_buttons);
     }
     if (test_vad) {

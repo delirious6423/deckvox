@@ -67,7 +67,12 @@ case "$(printf '%s' "${VOICE_ASR_MODEL:-Q6_K}" | tr '[:upper:]' '[:lower:]')" in
 esac
 
 STAGING_DIR=""
+TEMP_FILES=()
 cleanup() {
+  local f
+  for f in "${TEMP_FILES[@]+"${TEMP_FILES[@]}"}"; do
+    rm -f "${f}"
+  done
   if [[ -n "${STAGING_DIR}" && -d "${STAGING_DIR}" ]]; then
     rm -rf "${STAGING_DIR}"
   fi
@@ -141,13 +146,21 @@ download_pinned() {
   fi
 
   echo "==> Downloading ${label}..."
-  local -a curl_args=(-fSL --retry 3 --retry-delay 2 -o "${part}" "${url}")
+  local -a base_curl_args=(-fSL --retry 3 --retry-delay 2 -o "${part}" "${url}")
   if [[ -s "${part}" ]]; then
-    curl_args=(-C - "${curl_args[@]}")
-  fi
-  if ! curl "${curl_args[@]}"; then
-    echo "ERROR: failed to download ${label}: ${url}" >&2
-    return 1
+    if ! curl -C - "${base_curl_args[@]}"; then
+      echo "==> Resumed download failed for ${label}; retrying cleanly from scratch..."
+      rm -f "${part}"
+      if ! curl "${base_curl_args[@]}"; then
+        echo "ERROR: failed to download ${label}: ${url}" >&2
+        return 1
+      fi
+    fi
+  else
+    if ! curl "${base_curl_args[@]}"; then
+      echo "ERROR: failed to download ${label}: ${url}" >&2
+      return 1
+    fi
   fi
 
   if ! verify_asset "${label}" "${part}" "${sha}" "${size}"; then
@@ -160,8 +173,14 @@ download_pinned() {
 }
 
 install_runtime() {
-  if [[ -s "${LIB_DIR}/libtranscribe.so" ]]; then
-    echo "==> Runtime already present: ${LIB_DIR}/libtranscribe.so"
+  if [[ -d "${LIB_DIR}/libtranscribe.so" ]]; then
+    echo "ERROR: ${LIB_DIR}/libtranscribe.so is a directory; refusing to overwrite it" >&2
+    return 1
+  fi
+  local stamp="${LIB_DIR}/.transcribe-runtime.sha256"
+  local expected_stamp="${RUNTIME_SHA256}  ${RUNTIME_ASSET}"
+  if [[ -s "${LIB_DIR}/libtranscribe.so" && -f "${stamp}" ]] && [[ "$(cat "${stamp}")" == "${expected_stamp}" ]]; then
+    echo "==> Runtime already present and verified: ${LIB_DIR}/libtranscribe.so"
     return 0
   fi
 
@@ -195,7 +214,12 @@ install_runtime() {
     if [[ ! "${base}" =~ \.so(\.[0-9]+)*$ ]]; then
       continue
     fi
+    if [[ -d "${LIB_DIR}/${base}" ]]; then
+      echo "ERROR: ${LIB_DIR}/${base} is a directory; refusing to overwrite it" >&2
+      return 1
+    fi
     tmp="${LIB_DIR}/.${base}.part.$$"
+    TEMP_FILES+=("${tmp}")
     rm -f "${tmp}"
     cp -a "${entry}" "${tmp}"
     mv -f "${tmp}" "${LIB_DIR}/${base}"
@@ -203,7 +227,7 @@ install_runtime() {
 
   if [[ ! -e "${LIB_DIR}/libtranscribe.so" ]]; then
     local versioned
-    versioned="$(find "${LIB_DIR}" -maxdepth 1 -type f -name 'libtranscribe.so.*' -printf '%f\n' | sort | head -n 1)"
+    versioned="$(find "${LIB_DIR}" -maxdepth 1 -type f -name 'libtranscribe.so.*' -printf '%f\n' | sort -V | tail -n 1)"
     if [[ -n "${versioned}" ]]; then
       ln -sfn "${versioned}" "${LIB_DIR}/libtranscribe.so"
     fi
@@ -212,6 +236,11 @@ install_runtime() {
     echo "ERROR: failed to install libtranscribe.so into ${LIB_DIR}" >&2
     return 1
   fi
+  local stamp_tmp="${stamp}.part.$$"
+  TEMP_FILES+=("${stamp_tmp}")
+  rm -f "${stamp_tmp}"
+  printf '%s\n' "${expected_stamp}" > "${stamp_tmp}"
+  mv -f "${stamp_tmp}" "${stamp}"
   echo "==> Installed transcribe.cpp runtime: ${LIB_DIR}/libtranscribe.so"
 
   rm -rf "${STAGING_DIR}"
@@ -219,8 +248,18 @@ install_runtime() {
 }
 
 install_speaker_runtime() {
-  if [[ -s "${LIB_DIR}/libsherpa-onnx-c-api.so" && -s "${LIB_DIR}/libonnxruntime.so" ]]; then
-    echo "==> Speaker verification runtime already present: ${LIB_DIR}/libsherpa-onnx-c-api.so"
+  local name
+  for name in libsherpa-onnx-c-api.so libonnxruntime.so; do
+    if [[ -d "${LIB_DIR}/${name}" ]]; then
+      echo "ERROR: ${LIB_DIR}/${name} is a directory; refusing to overwrite it" >&2
+      return 1
+    fi
+  done
+  local stamp="${LIB_DIR}/.sherpa-onnx-runtime.sha256"
+  local expected_stamp="${SHERPA_SHA256}  ${SHERPA_ASSET}"
+  if [[ -s "${LIB_DIR}/libsherpa-onnx-c-api.so" && -s "${LIB_DIR}/libonnxruntime.so" && -f "${stamp}" ]] \
+     && [[ "$(cat "${stamp}")" == "${expected_stamp}" ]]; then
+    echo "==> Speaker verification runtime already present and verified: ${LIB_DIR}/libsherpa-onnx-c-api.so"
     return 0
   fi
 
@@ -235,19 +274,33 @@ install_speaker_runtime() {
     return 1
   fi
 
-  local name src tmp
+  local src src_dir entry base tmp
   for name in libsherpa-onnx-c-api.so libonnxruntime.so; do
-    src="$(find "${STAGING_DIR}/extract" -type f -name "${name}" -print -quit 2>/dev/null || true)"
+    src="$(find "${STAGING_DIR}/extract" \( -type f -o -type l \) -name "${name}" -print -quit 2>/dev/null || true)"
     if [[ -z "${src}" ]]; then
       echo "ERROR: ${SHERPA_ASSET} did not contain ${name}" >&2
       return 1
     fi
+    src_dir="$(dirname "${src}")"
     mkdir -p "${LIB_DIR}"
-    tmp="${LIB_DIR}/.${name}.part.$$"
-    rm -f "${tmp}"
-    cp -a "${src}" "${tmp}"
-    mv -f "${tmp}" "${LIB_DIR}/${name}"
+    while IFS= read -r -d '' entry; do
+      base="$(basename "${entry}")"
+      if [[ -d "${LIB_DIR}/${base}" ]]; then
+        echo "ERROR: ${LIB_DIR}/${base} is a directory; refusing to overwrite it" >&2
+        return 1
+      fi
+      tmp="${LIB_DIR}/.${base}.part.$$"
+      TEMP_FILES+=("${tmp}")
+      rm -f "${tmp}"
+      cp -a "${entry}" "${tmp}"
+      mv -f "${tmp}" "${LIB_DIR}/${base}"
+    done < <(find "${src_dir}" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \( -name "${name}" -o -name "${name}.*" \) -print0)
   done
+  local stamp_tmp="${stamp}.part.$$"
+  TEMP_FILES+=("${stamp_tmp}")
+  rm -f "${stamp_tmp}"
+  printf '%s\n' "${expected_stamp}" > "${stamp_tmp}"
+  mv -f "${stamp_tmp}" "${stamp}"
   echo "==> Installed speaker verification runtime: ${LIB_DIR}/libsherpa-onnx-c-api.so"
 
   rm -rf "${STAGING_DIR}"
@@ -260,11 +313,13 @@ install_built_binaries() {
   for bin in deckvox deckvox-server deckvox-daemon deckvox-hud; do
     local src="${PROJECT_DIR}/build/${bin}"
     local dest="${BIN_DIR}/${bin}"
-    if [[ -x "${src}" ]]; then
+    if [[ -f "${src}" && -x "${src}" ]]; then
       found=1
       if [[ ! -x "${dest}" || "${src}" -nt "${dest}" ]]; then
         mkdir -p "${BIN_DIR}"
         local tmp="${BIN_DIR}/.${bin}.part.$$"
+        TEMP_FILES+=("${tmp}")
+        rm -f "${tmp}"
         cp -p "${src}" "${tmp}"
         chmod 755 "${tmp}"
         mv -f "${tmp}" "${dest}"
@@ -272,15 +327,16 @@ install_built_binaries() {
       fi
     fi
   done
-  if [[ "${found}" == "0" ]]; then
-    if [[ -x "${BIN_DIR}/deckvox-server" && -x "${BIN_DIR}/deckvox-daemon" ]]; then
+  if [[ -f "${BIN_DIR}/deckvox-server" && -x "${BIN_DIR}/deckvox-server" \
+     && -f "${BIN_DIR}/deckvox-daemon" && -x "${BIN_DIR}/deckvox-daemon" ]]; then
+    if [[ "${found}" == "0" ]]; then
       echo "==> Using existing native binaries in ${BIN_DIR}"
-    else
-      echo "NOTE: No built binaries found in ${PROJECT_DIR}/build or ${BIN_DIR}."
-      echo "      Build with CMake (cmake -S . -B build && cmake --build build) and"
-      echo "      run 'cmake --install build --prefix \"${PROJECT_DIR}\"', or download a"
-      echo "      prebuilt Linux x86_64 release archive."
     fi
+  else
+    echo "NOTE: No complete native binary set found in ${PROJECT_DIR}/build or ${BIN_DIR}."
+    echo "      Build with CMake (cmake -S . -B build && cmake --build build) and"
+    echo "      run 'cmake --install build --prefix \"${PROJECT_DIR}\"', or download a"
+    echo "      prebuilt Linux x86_64 release archive."
   fi
 }
 

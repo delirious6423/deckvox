@@ -82,7 +82,7 @@ jobs:
             cp -a "$entry" "${stage}/lib/"
           done
           if [[ ! -e "${stage}/lib/libtranscribe.so" ]]; then
-            versioned="$(find "${stage}/lib" -maxdepth 1 -type f -name 'libtranscribe.so.*' -printf '%f\n' | sort | head -n 1)"
+            versioned="$(find "${stage}/lib" -maxdepth 1 -type f -name 'libtranscribe.so.*' -printf '%f\n' | sort -V | tail -n 1)"
             if [[ -n "${versioned}" ]]; then
               ln -sfn "${versioned}" "${stage}/lib/libtranscribe.so"
             fi
@@ -107,12 +107,15 @@ jobs:
           mkdir -p "${stage_root}/sherpa"
           tar -xjf "${stage_root}/${sherpa_asset}" -C "${stage_root}/sherpa"
           for libname in libsherpa-onnx-c-api.so libonnxruntime.so; do
-            src_file="$(find "${stage_root}/sherpa" -type f -name "${libname}" -print -quit)"
+            src_file="$(find "${stage_root}/sherpa" \( -type f -o -type l \) -name "${libname}" -print -quit)"
             if [[ -z "${src_file}" ]]; then
               echo "Speaker runtime archive missing ${libname}" >&2
               exit 1
             fi
-            cp -a "${src_file}" "${stage}/lib/"
+            sherpa_lib_dir="$(dirname "${src_file}")"
+            while IFS= read -r -d '' entry; do
+              cp -a "${entry}" "${stage}/lib/"
+            done < <(find "${sherpa_lib_dir}" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \( -name "${libname}" -o -name "${libname}.*" \) -print0)
           done
 
           touch "${stage}/models/.gitkeep"
@@ -124,10 +127,29 @@ jobs:
             cp -a third_party/licenses/. "${stage}/third_party/licenses/"
           fi
 
+          # Preserve any upstream license/notice files shipped inside the runtime archives.
+          copy_upstream_licenses() {
+            local src_root="$1"
+            local dst_dir="$2"
+            local found_any=0
+            while IFS= read -r -d '' lic; do
+              if [[ "${found_any}" == "0" ]]; then
+                mkdir -p "${dst_dir}"
+                found_any=1
+              fi
+              local rel="${lic#"${src_root}/"}"
+              local flat="${rel//\//__}"
+              cp -a "${lic}" "${dst_dir}/${flat}"
+            done < <(find "${src_root}" -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) -print0)
+          }
+          copy_upstream_licenses "${stage_root}/runtime" "${stage}/third_party/licenses/transcribe-runtime"
+          copy_upstream_licenses "${stage_root}/sherpa" "${stage}/third_party/licenses/sherpa-onnx-runtime"
+
           mkdir -p dist
           archive_base="deckvox-${GITHUB_REF_NAME}-linux-x86_64-cpu"
           tar -C "${stage_root}" -czf "dist/${archive_base}.tar.gz" "${archive_base}"
           (cd "${stage_root}" && zip -qr "${GITHUB_WORKSPACE}/dist/${archive_base}.zip" "${archive_base}")
+          (cd dist && sha256sum "${archive_base}.tar.gz" "${archive_base}.zip" > SHA256SUMS)
           ls -lh dist
           rm -rf "${stage_root}"
 

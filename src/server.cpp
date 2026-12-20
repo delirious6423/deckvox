@@ -17,6 +17,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <iostream>
+#include <limits>
 #include <mutex>
 #include <poll.h>
 #include <set>
@@ -59,7 +60,7 @@ struct ApiError {
 
 std::string error_type_for(int status) {
     if (status == 401) return "authentication_error";
-    if (403) return "permission_error";
+    if (status == 403) return "permission_error";
     if (status == 404) return "not_found_error";
     if (status == 429) return "rate_limit_error";
     return status >= 500 ? "api_error" : "invalid_request_error";
@@ -95,9 +96,8 @@ std::string header_ci(const httplib::Request& req, const std::string& name) {
 std::optional<std::string> authority_hostname(const std::string& auth) {
     std::string a = trim(auth);
     if (a.empty()) return std::nullopt;
-    // Strip userinfo if present (not expected for Host, possible for Origin).
-    auto at = a.rfind('@');
-    if (at != std::string::npos) a = a.substr(at + 1);
+    // Reject userinfo ('@') in Host and Origin authorities.
+    if (a.find('@') != std::string::npos) return std::nullopt;
     std::string host;
     if (starts_with(a, "[")) {
         size_t end = a.find(']');
@@ -138,6 +138,8 @@ std::optional<std::string> origin_hostname(const std::string& origin) {
     std::string o = trim(origin);
     auto p = o.find("://");
     if (p == std::string::npos) return std::nullopt;
+    std::string scheme = lower(o.substr(0, p));
+    if (scheme != "http" && scheme != "https") return std::nullopt;
     std::string rest = o.substr(p + 3);
     auto slash = rest.find('/');
     if (slash != std::string::npos) rest = rest.substr(0, slash);
@@ -152,11 +154,11 @@ std::string query_param(const httplib::Request& req, const std::string& key, con
 
 bool constant_time_equal(const std::string& a, const std::string& b) {
     size_t n = std::max(a.size(), b.size());
-    unsigned char diff = static_cast<unsigned char>(a.size() ^ b.size());
+    size_t diff = a.size() ^ b.size();
     for (size_t i = 0; i < n; ++i) {
         unsigned char ca = i < a.size() ? static_cast<unsigned char>(a[i]) : 0;
         unsigned char cb = i < b.size() ? static_cast<unsigned char>(b[i]) : 0;
-        diff = static_cast<unsigned char>(diff | (ca ^ cb));
+        diff |= static_cast<size_t>(ca ^ cb);
     }
     return diff == 0;
 }
@@ -176,6 +178,18 @@ ApiError decode_audio_to_16k(const std::string& raw, size_t max_samples, double 
     if (!ffmpeg) {
         return {503, "Audio requires resampling/decoding, but 'ffmpeg' is not installed on PATH."};
     }
+    if (max_samples > std::numeric_limits<size_t>::max() / sizeof(float)) {
+        return {500, "Internal server error"};
+    }
+    const size_t max_bytes = max_samples * sizeof(float);
+    std::vector<std::string> args = {
+        *ffmpeg, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
+        "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"};
+    std::vector<char*> cargv;
+    cargv.reserve(args.size() + 1);
+    for (auto& a : args) cargv.push_back(const_cast<char*>(a.c_str()));
+    cargv.push_back(nullptr);
+
     int in_pipe[2], out_pipe[2], err_pipe[2];
     if (pipe(in_pipe) != 0) return {500, "Internal server error"};
     if (pipe(out_pipe) != 0) {
@@ -200,13 +214,7 @@ ApiError decode_audio_to_16k(const std::string& raw, size_t max_samples, double 
         close(in_pipe[0]); close(in_pipe[1]);
         close(out_pipe[0]); close(out_pipe[1]);
         close(err_pipe[0]); close(err_pipe[1]);
-        std::vector<std::string> args = {
-            *ffmpeg, "-hide_banner", "-loglevel", "error", "-protocol_whitelist", "pipe",
-            "-i", "pipe:0", "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"};
-        std::vector<char*> cargv;
-        for (auto& a : args) cargv.push_back(const_cast<char*>(a.c_str()));
-        cargv.push_back(nullptr);
-        execvp(cargv[0], cargv.data());
+        execv(cargv[0], cargv.data());
         _exit(127);
     }
     close(in_pipe[0]);
@@ -225,7 +233,6 @@ ApiError decode_audio_to_16k(const std::string& raw, size_t max_samples, double 
     });
     fcntl(out_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(err_pipe[0], F_SETFL, O_NONBLOCK);
-    const size_t max_bytes = max_samples * sizeof(float);
     std::vector<char> bytes;
     std::string stderr_text;
     bool out_open = true, err_open = true;
@@ -259,7 +266,10 @@ ApiError decode_audio_to_16k(const std::string& raw, size_t max_samples, double 
                         bytes.insert(bytes.end(), buf, buf + n);
                         if (bytes.size() > max_bytes) { too_long = true; break; }
                     } else {
-                        if (stderr_text.size() < 8192) stderr_text.append(buf, n);
+                        if (stderr_text.size() < 8192) {
+                            size_t take = std::min<size_t>(static_cast<size_t>(n), 8192 - stderr_text.size());
+                            stderr_text.append(buf, take);
+                        }
                     }
                 } else if (n == 0) {
                     if (is_out) out_open = false; else err_open = false;
@@ -288,7 +298,7 @@ ApiError decode_audio_to_16k(const std::string& raw, size_t max_samples, double 
         close(err_pipe[0]);
         writer.join();
         std::string err = trim(stderr_text);
-        if (WIFEXITED(status) && WEXITSTATUS(status) != 0) {
+        if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
             if (!err.empty()) log_warn("ffmpeg decode failed: " + err.substr(0, 500));
             return {400, "Audio decoding failed; unsupported or corrupt audio."};
         }
@@ -372,8 +382,21 @@ public:
         : cfg_(std::move(cfg)),
           engine_(cfg_.asr_path.string(), cfg_.num_threads, cfg_.default_language,
                   cfg_.hotwords) {
-        max_samples_ = static_cast<size_t>(std::max(1.0, cfg_.max_audio_seconds) * 16000.0);
-        max_body_ = cfg_.max_upload_bytes + kBodyLimitOverhead;
+        double max_audio = std::isfinite(cfg_.max_audio_seconds)
+                               ? std::clamp(cfg_.max_audio_seconds, 1.0, 86400.0)
+                               : 1800.0;
+        double samples_d = max_audio * 16000.0;
+        size_t max_possible_samples = std::numeric_limits<size_t>::max() / sizeof(float);
+        if (!std::isfinite(samples_d) || samples_d >= static_cast<double>(max_possible_samples)) {
+            max_samples_ = max_possible_samples;
+        } else {
+            max_samples_ = static_cast<size_t>(samples_d);
+        }
+        if (cfg_.max_upload_bytes > std::numeric_limits<size_t>::max() - kBodyLimitOverhead) {
+            max_body_ = std::numeric_limits<size_t>::max();
+        } else {
+            max_body_ = cfg_.max_upload_bytes + kBodyLimitOverhead;
+        }
     }
 
     ~AsrServer() {
@@ -521,10 +544,7 @@ private:
         std::string bind_host = lower(strip_brackets(cfg_.host));
         bool wildcard = bind_host == "0.0.0.0" || bind_host == "::" || bind_host.empty();
         std::set<std::string> allowed;
-        if (is_loopback_host(cfg_.host)) {
-            allowed.insert("testserver");
-            allowed.insert("test");
-        } else if (!wildcard) {
+        if (!wildcard && !is_loopback_host(cfg_.host)) {
             allowed.insert(bind_host);
         }
         if (!wildcard && !is_loopback_host(*hostname) && !allowed.count(*hostname)) {
@@ -552,9 +572,12 @@ private:
             }
         }
         std::string cl = trim(header_ci(req, "Content-Length"));
-        if (!cl.empty() && cl.size() <= 18 && std::all_of(cl.begin(), cl.end(), [](unsigned char c) { return std::isdigit(c); })) {
-            unsigned long long len = std::strtoull(cl.c_str(), nullptr, 10);
-            if (len > max_body_) {
+        if (!cl.empty() && std::all_of(cl.begin(), cl.end(), [](unsigned char c) { return std::isdigit(c); })) {
+            size_t nz = cl.find_first_not_of('0');
+            std::string norm = (nz == std::string::npos) ? "0" : cl.substr(nz);
+            errno = 0;
+            unsigned long long len = std::strtoull(norm.c_str(), nullptr, 10);
+            if (errno == ERANGE || len > max_body_) {
                 set_openai_error(res, 413, "Request body exceeds maximum allowed size (" +
                                               std::to_string(cfg_.max_upload_bytes / (1024 * 1024)) + " MB).");
                 return false;
@@ -802,8 +825,14 @@ private:
             return;
         }
         size_t usable = req.body.size() - (req.body.size() % 2);
+        size_t n_samples = usable / 2;
+        if (n_samples > max_samples_) {
+            set_audio_error(res, {413, "Audio exceeds the maximum decoded duration (" +
+                                           format_seconds_zero(cfg_.max_audio_seconds) + "s)."});
+            return;
+        }
         std::vector<float> samples;
-        samples.reserve(usable / 2);
+        samples.reserve(n_samples);
         for (size_t i = 0; i + 1 < usable; i += 2) {
             int16_t v = static_cast<int16_t>(static_cast<unsigned char>(req.body[i]) |
                                              (static_cast<unsigned char>(req.body[i + 1]) << 8));
@@ -921,9 +950,13 @@ int run_server() {
     cfg.game_unload_grace_seconds = std::max(0.0, cfg_float(*server_cfg, "VOICE_GAME_UNLOAD_GRACE_SECONDS", "game_unload_grace_seconds", 5.0));
     cfg.num_threads = static_cast<int>(std::max<int64_t>(1, cfg_int(*server_cfg, "VOICE_NUM_THREADS", "num_threads", 4)));
     double upload_mb = cfg_float(*server_cfg, "VOICE_MAX_UPLOAD_MB", "max_upload_mb", 25.0);
-    cfg.max_upload_bytes = std::max<size_t>(1024 * 1024, static_cast<size_t>(upload_mb * 1024.0 * 1024.0));
+    if (!std::isfinite(upload_mb)) upload_mb = 25.0;
+    upload_mb = std::clamp(upload_mb, 0.1, 1024.0);
+    cfg.max_upload_bytes = static_cast<size_t>(upload_mb * 1024.0 * 1024.0);
     cfg.ffmpeg_timeout = std::max(1.0, cfg_float(*server_cfg, "VOICE_FFMPEG_TIMEOUT", "ffmpeg_timeout", 30.0));
-    cfg.max_audio_seconds = std::max(1.0, cfg_float(*server_cfg, "VOICE_MAX_AUDIO_SECONDS", "max_audio_seconds", 1800.0));
+    double max_audio = cfg_float(*server_cfg, "VOICE_MAX_AUDIO_SECONDS", "max_audio_seconds", 1800.0);
+    if (!std::isfinite(max_audio)) max_audio = 1800.0;
+    cfg.max_audio_seconds = std::clamp(max_audio, 1.0, 86400.0);
     cfg.hotwords = cfg_str(*server_cfg, "VOICE_HOTWORDS", "hotwords", "");
     cfg.default_language = trim(cfg_str(*server_cfg, "VOICE_LANGUAGE", "language", ""));
     cfg.host = strip_brackets(cfg_str(*server_cfg, "VOICE_HOST", "host", "127.0.0.1"));
@@ -932,6 +965,12 @@ int run_server() {
     if (cfg.port < 1 || cfg.port > 65535) {
         log_error("Invalid port " + std::to_string(cfg.port));
         return 1;
+    }
+    if (auto ev = env_value("VOICE_API_TOKEN"); ev && trim(*ev).empty()) {
+        auto it = server_cfg->find("api_token");
+        if (it != server_cfg->end() && it->second.is_string() && !trim(it->second.s).empty()) {
+            log_warn("VOICE_API_TOKEN is set but empty; overriding non-empty [server].api_token and disabling auth");
+        }
     }
     cfg.api_token = cfg_str(*server_cfg, "VOICE_API_TOKEN", "api_token", "");
 

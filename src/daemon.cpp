@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -22,6 +23,7 @@
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,27 +43,59 @@
 #include <unistd.h>
 #include <vector>
 
+extern char** environ;
+
 namespace deckvox {
 namespace {
 
 using json = nlohmann::json;
 using Clock = std::chrono::steady_clock;
 
-int g_signal_pipe_wr = -1;
+std::atomic<int> g_signal_pipe_wr{-1};
+static_assert(std::atomic<int>::is_always_lock_free, "atomic<int> must be lock-free for signal handler");
+volatile sig_atomic_t g_sig_quit = 0;
+volatile sig_atomic_t g_sig_toggle = 0;
+volatile sig_atomic_t g_sig_stop = 0;
+volatile sig_atomic_t g_sig_cli = 0;
 
 void daemon_signal_handler(int signum) {
-    int fd = g_signal_pipe_wr;
-    if (fd < 0) return;
-    char c = 'q';
-    if (signum == SIGUSR1) c = 't';
-    else if (signum == SIGUSR2) c = 's';
+    int saved_errno = errno;
+    if (signum == SIGUSR1) g_sig_toggle = 1;
+    else if (signum == SIGUSR2) g_sig_stop = 1;
 #ifdef SIGURG
-    else if (signum == SIGURG) c = 'c';
+    else if (signum == SIGURG) g_sig_cli = 1;
 #endif
-    else if (signum == SIGTERM || signum == SIGINT) c = 'q';
-    else return;
-    ssize_t ignored = ::write(fd, &c, 1);
-    (void)ignored;
+    else if (signum == SIGTERM || signum == SIGINT) g_sig_quit = 1;
+    else {
+        errno = saved_errno;
+        return;
+    }
+    int fd = g_signal_pipe_wr.load(std::memory_order_relaxed);
+    if (fd >= 0) {
+        char c = '!';
+        ssize_t ignored = ::write(fd, &c, 1);
+        (void)ignored;
+    }
+    errno = saved_errno;
+}
+
+std::vector<std::string> build_env_strings(const std::map<std::string, std::string>& overrides) {
+    std::vector<std::string> out;
+    if (environ) {
+        for (char** p = environ; *p; ++p) {
+            std::string entry(*p);
+            size_t eq = entry.find('=');
+            if (eq != std::string::npos) {
+                std::string key = entry.substr(0, eq);
+                if (overrides.count(key)) continue;
+            }
+            out.push_back(std::move(entry));
+        }
+    }
+    for (const auto& [k, v] : overrides) {
+        if (!k.empty()) out.push_back(k + "=" + v);
+    }
+    return out;
 }
 
 double now_sec() {
@@ -170,16 +204,15 @@ bool parse_endpoint(const std::string& raw, Endpoint* out, std::string* error) {
     }
     int port = 80;
     if (!port_str.empty()) {
-        for (char c : port_str)
-            if (c < '0' || c > '9') {
-                if (error) *error = "invalid port";
-                return false;
-            }
-        port = std::atoi(port_str.c_str());
-        if (port < 1 || port > 65535) {
+        unsigned int p = 0;
+        const char* begin = port_str.data();
+        const char* end = begin + port_str.size();
+        auto [ptr, ec] = std::from_chars(begin, end, p);
+        if (ec != std::errc{} || ptr != end || p < 1 || p > 65535) {
             if (error) *error = "invalid port";
             return false;
         }
+        port = static_cast<int>(p);
     }
     if (out) {
         out->host = host;
@@ -217,6 +250,9 @@ std::string build_wav_bytes(const float* samples, size_t n, int sample_rate) {
         b.push_back(static_cast<uint8_t>((v >> 16) & 0xFF));
         b.push_back(static_cast<uint8_t>((v >> 24) & 0xFF));
     };
+    if (n > (static_cast<size_t>(std::numeric_limits<uint32_t>::max()) - 36) / 2) {
+        return {};
+    }
     uint32_t data_bytes = static_cast<uint32_t>(n * 2);
     b.insert(b.end(), {'R', 'I', 'F', 'F'});
     u32(36 + data_bytes);
@@ -275,10 +311,15 @@ public:
             if (error) *error = "VAD is not loaded";
             return false;
         }
-        pcm_.insert(pcm_.end(), samples, samples + n_samples);
-        total_fed_ += n_samples;
+        if (n_samples <= 0) return true;
+        if (!samples) {
+            if (error) *error = "null audio samples";
+            return false;
+        }
         std::vector<float> probs;
         if (!engine_->feed(samples, n_samples, &probs, error)) return false;
+        pcm_.insert(pcm_.end(), samples, samples + n_samples);
+        total_fed_ += n_samples;
         process_probs(probs);
         trim_buffer();
         return true;
@@ -461,7 +502,8 @@ public:
             return 1;
         }
 
-        int lock_fd = ::open((cfg_.runtime_dir / "daemon.lock").c_str(), O_CREAT | O_RDWR, 0600);
+        int lock_fd = ::open((cfg_.runtime_dir / "daemon.lock").c_str(),
+                             O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (lock_fd < 0 || flock(lock_fd, LOCK_EX | LOCK_NB) != 0) {
             log_error(std::string("Another Deckvox daemon instance is already running (") +
                       std::strerror(errno) + "); exiting");
@@ -503,7 +545,11 @@ public:
         }
         // Install signal handlers before publishing the PID file so a CLI action
         // issued immediately after startup can never race with handler setup.
-        g_signal_pipe_wr = wake_pipe_[1];
+        g_sig_quit = 0;
+        g_sig_toggle = 0;
+        g_sig_stop = 0;
+        g_sig_cli = 0;
+        g_signal_pipe_wr.store(wake_pipe_[1], std::memory_order_release);
         struct sigaction sa {};
         sa.sa_handler = daemon_signal_handler;
         sigemptyset(&sa.sa_mask);
@@ -556,17 +602,25 @@ public:
                 char buf[256];
                 for (;;) {
                     ssize_t n = ::read(wake_pipe_[0], buf, sizeof(buf));
+                    if (n < 0 && errno == EINTR) continue;
                     if (n <= 0) break;
-                    for (ssize_t i = 0; i < n; ++i) {
-                        switch (buf[i]) {
-                            case 't': enqueue_command("toggle"); break;
-                            case 's': enqueue_command("stop"); break;
-                            case 'c': enqueue_command("cli_cmd"); break;
-                            case 'q': enqueue_command("quit"); break;
-                            default: break;
-                        }
-                    }
                 }
+            }
+            if (g_sig_quit) {
+                g_sig_quit = 0;
+                enqueue_command("quit");
+            }
+            if (g_sig_toggle) {
+                g_sig_toggle = 0;
+                enqueue_command("toggle");
+            }
+            if (g_sig_stop) {
+                g_sig_stop = 0;
+                enqueue_command("stop");
+            }
+            if (g_sig_cli) {
+                g_sig_cli = 0;
+                enqueue_command("cli_cmd");
             }
             // Drain and process queued commands.
             for (;;) {
@@ -634,12 +688,12 @@ private:
     bool segment_flush_event_ = false;
     bool hybrid_hold_active_ = false;
     bool flush_requested_ = false;
-    bool mic_reader_alive_ = false;
-    bool mic_ready_ = false;
+    std::atomic<bool> mic_reader_alive_{false};
+    std::atomic<bool> mic_ready_{false};
     double last_dictation_end_ = 0.0;
     double last_speech_ts_ = 0.0;
     std::optional<int64_t> last_vad_end_sample_;
-    double can_clear_until_ = 0.0;
+    std::atomic<double> can_clear_until_{0.0};
     int last_rms_level_ = -1;
     double last_rms_push_ts_ = 0.0;
     int zero_audio_frames_ = 0;
@@ -668,7 +722,8 @@ private:
     bool warmup_in_flight_ = false;
     std::thread warmup_thread_;
 
-    std::atomic<int> hid_fd_{-1};
+    std::mutex hid_mu_;
+    int hid_fd_ = -1;
     std::thread audio_thread_;
     std::thread worker_thread_;
     std::thread hid_thread_;
@@ -794,8 +849,8 @@ private:
     }
 
     void emit_haptic(const std::string& kind) {
-        int fd = hid_fd_.load();
-        trigger_deck_haptic(fd, kind, cfg_.haptics);
+        std::lock_guard<std::mutex> lock(hid_mu_);
+        trigger_deck_haptic(hid_fd_, kind, cfg_.haptics);
     }
 
     bool is_terminal_focused() {
@@ -1162,14 +1217,16 @@ private:
                 }
                 bool still_active = false, in_speech = false;
                 int pending = 0;
+                std::string hint;
                 {
                     std::lock_guard<std::recursive_mutex> lk(mu_);
                     still_active = active_;
                     in_speech = in_speech_;
                     pending = pending_segments_;
+                    if (still_active && was_shown && !in_speech && pending == 0) hint = listening_hint();
                 }
                 if (still_active && was_shown && !in_speech && pending == 0) {
-                    hud_.update(true, "listening", "", listening_hint());
+                    hud_.update(true, "listening", "", hint);
                 } else if (show_ready_toast && !still_active && !in_speech && pending == 0) {
                     std::string label = already ? "ASR ready" : "ASR ready (" + load_seconds + "s)";
                     hud_.update(true, "committed", label, "", 1.2);
@@ -1212,6 +1269,7 @@ private:
     void start_dictation() {
         bool changed = false;
         std::vector<std::vector<float>> pre_frames;
+        std::thread old_ondemand;
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
             if (!active_) {
@@ -1226,38 +1284,40 @@ private:
                 zero_audio_frames_ = 0;
                 dead_mic_warned_ = false;
                 last_rms_level_ = -1;
-                can_clear_until_ = 0.0;
+                can_clear_until_.store(0.0);
                 segment_flush_event_ = false;
                 flush_requested_ = false;
                 active_ = true;
                 if (cfg_.warm_mic) {
                     for (const auto& f : preroll_) pre_frames.push_back(f);
                     preroll_.clear();
-                } else {
-                    ondemand_stop_.store(false);
-                    if (ondemand_thread_.joinable()) ondemand_thread_.join();
-                    ondemand_thread_ = std::thread([this]() { ondemand_capture_loop(); });
+                } else if (ondemand_thread_.joinable()) {
+                    ondemand_stop_.store(true);
+                    old_ondemand = std::move(ondemand_thread_);
                 }
                 changed = true;
             }
         }
+        if (old_ondemand.joinable()) old_ondemand.join();
         if (!changed) return;
         if (cfg_.warm_mic) {
             std::lock_guard<std::recursive_mutex> lock(mu_);
             for (const auto& f : pre_frames) feed_active_frame_locked(f);
+        } else {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            if (!active_) return;
+            ondemand_stop_.store(false);
+            ondemand_thread_ = std::thread([this]() { ondemand_capture_loop(); });
         }
         log_info("Dictation ON");
         emit_haptic("start");
         trigger_model_warmup(false);
-        if (cfg_.warm_mic && mic_reader_alive_ && !mic_ready_) {
+        if (cfg_.warm_mic && mic_reader_alive_.load() && !mic_ready_.load()) {
             hud_.update(true, "loading", "", "Waking microphone...", 0.0, false);
             auto deadline = Clock::now() + std::chrono::milliseconds(1500);
             bool rollback = false;
             while (Clock::now() < deadline) {
-                {
-                    std::lock_guard<std::recursive_mutex> lock(mu_);
-                    if (mic_ready_) break;
-                }
+                if (mic_ready_.load()) break;
                 if (stop_event_.load()) return;
                 if (consume_abort_command_locked_cmd()) {
                     rollback = true;
@@ -1281,20 +1341,21 @@ private:
                 hud_.update(false, "idle", "", "");
                 return;
             }
-            if (!mic_ready_) {
+            if (!mic_ready_.load()) {
                 log_warn("Timed out waiting for PipeWire mic stream to deliver first audio frame");
             }
         }
+        std::string hint;
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
             if (!active_) return;
+            hint = listening_hint();
         }
         play_chime(cfg_, true);
         {
             std::lock_guard<std::mutex> lock(clip_mu_);
             last_pasted_len_ = 0;
         }
-        std::string hint = listening_hint();
         hud_.update(true, "listening", "", hint, 0.0, false, false);
         if (!hud_.enabled()) notify_desktop("Dictation ON", hint, cfg_.notify);
     }
@@ -1406,8 +1467,7 @@ private:
             in_term = last_pasted_in_terminal_;
             last_pasted_len_ = 0;
         }
-        can_clear_until_ = 0.0;
-        session_last_text_.clear();
+        can_clear_until_.store(0.0);
         if (pasted_len > 0) {
             if (kbd_.available()) {
                 bool eff_terminal = in_term || is_terminal_focused();
@@ -1421,6 +1481,7 @@ private:
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
             still_active = active_;
+            session_last_text_.clear();
             svad_.reset();
             in_speech_ = false;
             speech_preroll_.clear();
@@ -1462,7 +1523,10 @@ private:
             return false;
         }
         bool pasted_ok = paste_text(last_text, false, 0);
-        session_last_text_.clear();
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            session_last_text_.clear();
+        }
         if (!pasted_ok) {
             hud_.update(true, "error", "Paste failed", "", 1.4, false, false);
             return false;
@@ -1479,7 +1543,7 @@ private:
             pasted_len = last_pasted_len_;
         }
         bool can_clear = pasted_len > 0;
-        if (can_clear && !still_active) can_clear_until_ = now_sec() + cfg_.hud_commit_hold_sec;
+        if (can_clear && !still_active) can_clear_until_.store(now_sec() + cfg_.hud_commit_hold_sec);
         double auto_clear = still_active ? 0.0 : (can_clear ? cfg_.hud_commit_hold_sec : 1.4);
         hud_.update(true, "committed", last_text, "", auto_clear, can_clear, true);
         return true;
@@ -1546,6 +1610,7 @@ private:
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
 
+        bool need_snap = false;
         {
             std::lock_guard<std::mutex> lock(clip_mu_);
             last_pasted_len_ = 0;
@@ -1553,7 +1618,14 @@ private:
             if (restore_scheduled_) {
                 restore_scheduled_ = false;
             } else if (cfg_.restore_clipboard) {
-                saved_clip_ = clipboard_.snapshot();
+                need_snap = true;
+            }
+        }
+        if (need_snap) {
+            auto snap = clipboard_.snapshot();
+            std::lock_guard<std::mutex> lock(clip_mu_);
+            if (!restore_scheduled_) {
+                saved_clip_ = std::move(snap);
             }
         }
 
@@ -1604,7 +1676,7 @@ private:
     }
 
     // ---- voice commands ---------------------------------------------------
-    bool run_single_voice_action(const VoiceAction& action) {
+    bool run_single_voice_action(const VoiceAction& action, bool* keep_hud = nullptr) {
         if (action.kind == "stop_dictation") {
             enqueue_command("stop");
             return true;
@@ -1614,13 +1686,20 @@ private:
             return true;
         }
         if (action.kind == "paste_last") {
-            return !paste_last_transcript();
+            if (paste_last_transcript()) {
+                if (keep_hud) *keep_hud = true;
+                return false;
+            }
+            return true;
         }
         if (!kbd_.available()) {
             log_warn("Cannot execute voice command '" + action.label + "' without /dev/uinput");
             return false;
         }
-        session_last_text_.clear();
+        {
+            std::lock_guard<std::recursive_mutex> lock(mu_);
+            session_last_text_.clear();
+        }
         if (action.kind == "key") {
             if (action.ctrl && (action.key == "c" || action.key == "x")) {
                 std::lock_guard<std::mutex> lock(clip_mu_);
@@ -1682,14 +1761,15 @@ private:
         log_info("Voice command: " + summary);
         emit_haptic("command");
         bool stopped = false;
+        bool keep_hud = false;
         for (size_t i = 0; i < actions.size(); ++i) {
             if (i > 0) std::this_thread::sleep_for(std::chrono::milliseconds(45));
-            if (run_single_voice_action(actions[i])) {
+            if (run_single_voice_action(actions[i], &keep_hud)) {
                 stopped = true;
                 break;
             }
         }
-        if (stopped) return;
+        if (stopped || keep_hud) return;
         bool still_active = false, in_speech = false;
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
@@ -1822,8 +1902,21 @@ private:
                     char buf[96];
                     std::snprintf(buf, sizeof(buf), "%.2f (threshold %.2f)", similarity, threshold);
                     log_info(std::string("Ignored background/non-profile speech segment: voice match ") + buf);
-                    std::lock_guard<std::recursive_mutex> lock(mu_);
-                    decrement_pending_locked(&seg);
+                    bool still_active = false, in_speech = false;
+                    int pending = 0;
+                    std::string hint;
+                    {
+                        std::lock_guard<std::recursive_mutex> lock(mu_);
+                        decrement_pending_locked(&seg);
+                        still_active = active_;
+                        in_speech = in_speech_;
+                        pending = pending_segments_;
+                        if (!in_speech && pending == 0 && still_active) hint = listening_hint();
+                    }
+                    if (!in_speech && pending == 0) {
+                        if (still_active) hud_.update(true, "listening", "", hint);
+                        else hud_.update(false, "idle", "", "");
+                    }
                     continue;
                 }
             }
@@ -1857,7 +1950,7 @@ private:
             }
             {
                 std::lock_guard<std::recursive_mutex> lock(mu_);
-                if (seg.utterance_gen != utterance_gen_) {
+                if (stop_event_.load() || seg.utterance_gen != utterance_gen_) {
                     decrement_pending_locked(&seg);
                     continue;
                 }
@@ -1889,11 +1982,9 @@ private:
                         {
                             std::lock_guard<std::recursive_mutex> lock(mu_);
                             last_speech_ts_ = now_sec();
-                        }
-                        {
-                            std::lock_guard<std::recursive_mutex> lock(mu_);
                             decrement_pending_locked(&seg);
                         }
+                        if (stop_event_.load()) continue;
                         execute_voice_actions(actions);
                         continue;
                     }
@@ -1934,7 +2025,8 @@ private:
                             log_warn("Focus changed during stitch ('" + prev_win + "' -> '" + cur_win +
                                      "'); skipping stitch backspaces");
                         } else {
-                            bool had_space = needs_trailing_space(prev_chunk);
+                            bool had_space = !is_pure_punctuation(prev_chunk) &&
+                                             needs_trailing_space(prev_chunk);
                             leading_bs = static_cast<int>(utf8_length(prev_chunk) - utf8_length(new_prev)) +
                                          (had_space ? 1 : 0);
                             std::string sep = needs_trailing_space(new_prev) ? " " : "";
@@ -1947,6 +2039,11 @@ private:
                     log_info("ASR: " + text);
                 } else {
                     log_info("ASR: " + std::to_string(utf8_length(text)) + " chars");
+                }
+                if (stop_event_.load()) {
+                    std::lock_guard<std::recursive_mutex> lock(mu_);
+                    decrement_pending_locked(&seg);
+                    continue;
                 }
                 bool paste_ok = false;
                 if (leading_bs > 0) {
@@ -1982,11 +2079,11 @@ private:
                     }
                     bool can_clear = pasted_len > 0;
                     if (still_active) {
-                        can_clear_until_ = can_clear ? now_sec() + 30.0 : 0.0;
+                        can_clear_until_.store(can_clear ? now_sec() + 30.0 : 0.0);
                         hud_.update(true, "committed", text, "", 0.0, can_clear, has_hist);
                     } else {
                         double hold_sec = (can_clear || has_hist) ? cfg_.hud_commit_hold_sec : 1.2;
-                        can_clear_until_ = can_clear ? now_sec() + hold_sec : 0.0;
+                        can_clear_until_.store(can_clear ? now_sec() + hold_sec : 0.0);
                         hud_.update(true, "committed", text, "", hold_sec, can_clear, has_hist);
                     }
                 }
@@ -1994,15 +2091,17 @@ private:
                 dump_debug_segment(samples, dur_sec, seg.gap_sec, false, "", "", latency_ms, rtf);
                 bool still_active = false, in_speech = false;
                 int pending = 0;
+                std::string hint;
                 {
                     std::lock_guard<std::recursive_mutex> lock(mu_);
                     decrement_pending_locked(&seg);
                     still_active = active_;
                     in_speech = in_speech_;
                     pending = pending_segments_;
+                    if (!in_speech && pending == 0 && still_active) hint = listening_hint();
                 }
                 if (!in_speech && pending == 0) {
-                    if (still_active) hud_.update(true, "listening", "", listening_hint());
+                    if (still_active) hud_.update(true, "listening", "", hint);
                     else hud_.update(false, "idle", "", "");
                 }
             }
@@ -2024,7 +2123,7 @@ private:
             std::lock_guard<std::mutex> lock(clip_mu_);
             pasted_len = last_pasted_len_;
         }
-        if (pasted_len > 0 && now_sec() <= can_clear_until_) enqueue_command("clear_last");
+        if (pasted_len > 0 && now_sec() <= can_clear_until_.load()) enqueue_command("clear_last");
     }
 
     void hid_watcher_loop() {
@@ -2045,15 +2144,18 @@ private:
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-            int fd = ::open(dev_path->c_str(), O_RDWR | O_NONBLOCK);
-            if (fd < 0) fd = ::open(dev_path->c_str(), O_RDONLY | O_NONBLOCK);
+            int fd = ::open(dev_path->c_str(), O_RDWR | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0) fd = ::open(dev_path->c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
             if (fd < 0) {
                 log_warn("Cannot open " + *dev_path + ": " + std::strerror(errno));
                 for (int i = 0; i < 20 && !stop_event_.load(); ++i)
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
                 continue;
             }
-            hid_fd_.store(fd);
+            {
+                std::lock_guard<std::mutex> lock(hid_mu_);
+                hid_fd_ = fd;
+            }
             std::vector<std::string> extras;
             if (cancel_btn != "NONE") extras.push_back("cancel=" + cancel_btn);
             if (cfg_.preload_button != "NONE") extras.push_back("preload=" + cfg_.preload_button);
@@ -2090,6 +2192,7 @@ private:
                         }
                     }
                     if (pr <= 0) continue;
+                    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) break;
                     if (!(pfd.revents & POLLIN)) continue;
                     uint8_t pkt[64];
                     ssize_t n = ::read(fd, pkt, sizeof(pkt));
@@ -2171,7 +2274,11 @@ private:
             } catch (const std::exception& e) {
                 log_warn(std::string("HID read error (") + e.what() + "); reconnecting...");
             }
-            hid_fd_.store(-1);
+            {
+                std::lock_guard<std::mutex> lock(hid_mu_);
+                hid_fd_ = -1;
+                ::close(fd);
+            }
             if ((cfg_.mode == "hold" && was_pressed) ||
                 (cfg_.mode == "hybrid" && was_pressed && hybrid_hint_promoted)) {
                 enqueue_command("stop");
@@ -2179,7 +2286,6 @@ private:
             was_pressed = preload_was_pressed = cancel_was_pressed = false;
             hybrid_press_ts.reset();
             hybrid_started_from_idle = hybrid_hint_promoted = false;
-            ::close(fd);
             if (!stop_event_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
     }
@@ -2197,6 +2303,17 @@ private:
             log_error("'pw-record' not found on PATH; cannot capture microphone audio");
             return out;
         }
+        std::string latency = std::to_string(kWindowSize) + "/" + std::to_string(kSampleRate);
+        std::vector<std::string> env_storage = build_env_strings({{"PIPEWIRE_LATENCY", latency}});
+        std::vector<char*> cenvp;
+        cenvp.reserve(env_storage.size() + 1);
+        for (auto& s : env_storage) cenvp.push_back(s.data());
+        cenvp.push_back(nullptr);
+        char arg_rate[] = "--rate=16000";
+        char arg_chan[] = "--channels=1";
+        char arg_fmt[] = "--format=s16";
+        char arg_dash[] = "-";
+        char* cargv[] = {const_cast<char*>(bin->c_str()), arg_rate, arg_chan, arg_fmt, arg_dash, nullptr};
         int pipefd[2] = {-1, -1};
         if (pipe2(pipefd, O_CLOEXEC) != 0) return out;
         pid_t pid = fork();
@@ -2208,17 +2325,14 @@ private:
         if (pid == 0) {
             setsid();
             dup2(pipefd[1], STDOUT_FILENO);
-            int devnull = ::open("/dev/null", O_WRONLY);
+            int devnull = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
             if (devnull >= 0) {
                 dup2(devnull, STDERR_FILENO);
                 ::close(devnull);
             }
             ::close(pipefd[0]);
             ::close(pipefd[1]);
-            std::string latency = std::to_string(kWindowSize) + "/" + std::to_string(kSampleRate);
-            setenv("PIPEWIRE_LATENCY", latency.c_str(), 1);
-            execlp(bin->c_str(), bin->c_str(), "--rate=16000", "--channels=1", "--format=s16", "-",
-                   static_cast<char*>(nullptr));
+            execve(cargv[0], cargv, cenvp.data());
             _exit(127);
         }
         ::close(pipefd[1]);
@@ -2308,6 +2422,7 @@ private:
             if (pr <= 0) continue;
             uint8_t chunk[4096];
             ssize_t n = ::read(proc.fd, chunk, sizeof(chunk));
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) break;
             bool active_now;
             {
@@ -2330,19 +2445,13 @@ private:
     }
 
     void warm_audio_reader_loop() {
-        {
-            std::lock_guard<std::recursive_mutex> lock(mu_);
-            mic_reader_alive_ = true;
-        }
+        mic_reader_alive_.store(true);
         if (cfg_.idle_mic_close_sec > 0) {
             log_info("Warm PipeWire mic stream in lazy idle-close mode (auto-close after " +
                      std::to_string(static_cast<int>(cfg_.idle_mic_close_sec)) + "s idle)");
         }
         while (!stop_event_.load()) {
-            {
-                std::lock_guard<std::recursive_mutex> lock(mu_);
-                mic_ready_ = false;
-            }
+            mic_ready_.store(false);
             if (cfg_.idle_mic_close_sec > 0) {
                 while (!stop_event_.load()) {
                     bool active_now;
@@ -2395,17 +2504,11 @@ private:
                                         "); restarting capture");
                     break;
                 }
-                {
-                    std::lock_guard<std::recursive_mutex> lock(mu_);
-                    if (!mic_ready_) mic_ready_ = true;
-                }
+                if (!mic_ready_.load()) mic_ready_.store(true);
                 feed_capture_bytes(buf, chunk, static_cast<size_t>(n), closed_for_idle, false);
                 if (closed_for_idle) break;
             }
-            {
-                std::lock_guard<std::recursive_mutex> lock(mu_);
-                mic_ready_ = false;
-            }
+            mic_ready_.store(false);
             terminate_capture(proc);
             if (closed_for_idle) {
                 log_info("Closed idle PipeWire mic stream (Bluetooth A2DP & power saved)");
@@ -2414,11 +2517,8 @@ private:
                     std::this_thread::sleep_for(std::chrono::milliseconds(100));
             }
         }
-        {
-            std::lock_guard<std::recursive_mutex> lock(mu_);
-            mic_reader_alive_ = false;
-            mic_ready_ = false;
-        }
+        mic_reader_alive_.store(false);
+        mic_ready_.store(false);
     }
 
     // ---- CLI command files / auto-stop -----------------------------------
@@ -2485,7 +2585,7 @@ private:
     void shutdown() {
         if (shutdown_done_) return;
         shutdown_done_ = true;
-        g_signal_pipe_wr = -1;
+        g_signal_pipe_wr.store(-1, std::memory_order_release);
         stop_event_.store(true);
         {
             std::lock_guard<std::recursive_mutex> lock(mu_);
@@ -2495,6 +2595,11 @@ private:
             stop_dictation();
         } catch (...) {
         }
+        if (audio_thread_.joinable()) audio_thread_.join();
+        if (hid_thread_.joinable()) hid_thread_.join();
+        if (worker_thread_.joinable()) worker_thread_.join();
+        if (ondemand_thread_.joinable()) ondemand_thread_.join();
+        if (warmup_thread_.joinable()) warmup_thread_.join();
         // Restore any pending clipboard snapshot on shutdown.
         {
             std::optional<ClipboardSnapshot> snap;
@@ -2511,11 +2616,6 @@ private:
                 }
             }
         }
-        if (audio_thread_.joinable()) audio_thread_.join();
-        if (hid_thread_.joinable()) hid_thread_.join();
-        if (worker_thread_.joinable()) worker_thread_.join();
-        if (ondemand_thread_.joinable()) ondemand_thread_.join();
-        if (warmup_thread_.joinable()) warmup_thread_.join();
         {
             std::lock_guard<std::mutex> lock(speaker_mu_);
             speaker_extractor_.reset();
@@ -2527,24 +2627,21 @@ private:
         if (instance_owned_) {
             fs::remove(cfg_.pid_file, ec);
             if (fs::is_directory(cfg_.runtime_dir, ec)) {
-                for (const auto& e : fs::directory_iterator(cfg_.runtime_dir, ec)) {
-                    std::string n = e.path().filename().string();
+                std::error_code it_ec;
+                for (fs::directory_iterator it(cfg_.runtime_dir, it_ec), end; !it_ec && it != end;
+                     it.increment(it_ec)) {
+                    std::string n = it->path().filename().string();
                     if (starts_with(n, "cli_command")) {
                         std::error_code ec2;
-                        fs::remove(e.path(), ec2);
+                        fs::remove(it->path(), ec2);
                     }
                 }
             }
         }
         if (lock_fd_ >= 0) {
-            if (instance_owned_) {
-                if (cfg_.owns_runtime_dir) {
-                    std::error_code ec2;
-                    fs::remove_all(cfg_.runtime_dir, ec2);
-                } else {
-                    std::error_code ec2;
-                    fs::remove(cfg_.runtime_dir / "daemon.lock", ec2);
-                }
+            if (instance_owned_ && cfg_.owns_runtime_dir) {
+                std::error_code ec2;
+                fs::remove_all(cfg_.runtime_dir, ec2);
             }
             ::close(lock_fd_);
             lock_fd_ = -1;
@@ -2576,7 +2673,7 @@ int daemon_test_buttons(double seconds) {
     }
     std::cout << "Monitoring " << *dev << " for " << static_cast<int>(seconds)
               << "s — press R1/L1/L4/R4/L5/R5/DPAD..." << std::endl;
-    int fd = ::open(dev->c_str(), O_RDONLY | O_NONBLOCK);
+    int fd = ::open(dev->c_str(), O_RDONLY | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) {
         std::cerr << "Cannot open " << *dev << ": " << std::strerror(errno) << "\n";
         return 1;
@@ -2674,6 +2771,10 @@ int daemon_test_vad_wav(const fs::path& wav_path, const std::string& server_url_
     for (const auto& seg : segments) {
         ++idx;
         std::string wav = build_wav_bytes(seg.samples.data(), seg.samples.size(), kSampleRate);
+        if (wav.empty()) {
+            std::cerr << "Segment " << idx << " too large for WAV encoding\n";
+            return 1;
+        }
         httplib::Client cli(ep.host, ep.port);
         cli.set_connection_timeout(5, 0);
         cli.set_read_timeout(60, 0);
