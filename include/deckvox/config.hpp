@@ -53,7 +53,7 @@ struct ConfigIssue {
     std::string format() const;
 };
 
-// Coercion helpers matching deckvox_config.py precedence and leniency.
+// Coercion helpers implementing env > TOML > default precedence and leniency.
 std::string cfg_str(const ConfigTable& cfg, const std::string& env_key,
                     const std::string& toml_key, const std::string& def);
 bool cfg_bool(const ConfigTable& cfg, const std::string& env_key,

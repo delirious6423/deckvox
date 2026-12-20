@@ -87,8 +87,8 @@ bool parse_bool_string(const std::string& raw) {
 bool parse_double_string(const std::string& raw, double* out) {
     std::string s = trim(raw);
     if (s.empty()) return false;
-    // Accept the numeric syntax accepted by Python float() (including inf/nan,
-    // which the caller then rejects with the non-finite warning).
+    // Accept decimal/exponent syntax including inf/nan, which the caller then
+    // rejects as non-finite.
     char* end = nullptr;
     errno = 0;
     double v = std::strtod(s.c_str(), &end);

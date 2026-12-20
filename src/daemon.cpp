@@ -239,8 +239,8 @@ std::string build_wav_bytes(const float* samples, size_t n, int sample_rate) {
 }
 
 // Streaming Silero VAD segment extractor on top of transcribe.cpp's VAD
-// probability stream. Produces speech segments analogous to sherpa-onnx's
-// VoiceActivityDetector (threshold/min_speech/min_silence/max_speech).
+// probability stream. Produces speech segments using threshold/min_speech/
+// min_silence/max_speech semantics equivalent to the original daemon state machine.
 class StreamingVad {
 public:
     StreamingVad(VadEngine* engine, const DaemonConfig* cfg)

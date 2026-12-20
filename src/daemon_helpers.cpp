@@ -1356,7 +1356,7 @@ std::optional<std::string> ClipboardBackend::get_text_if_plain() {
         if (proc.status == 0) {
             std::string text(proc.out.begin(), proc.out.end());
             if (!text.empty() && text.back() == '\n') text.pop_back();
-            if (!text.empty()) return text;  // Python returns None for empty clipboard text
+            if (!text.empty()) return text;  // Treat empty clipboard text as unavailable.
         }
     }
     if (xclip_ && !envd["DISPLAY"].empty()) {

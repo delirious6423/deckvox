@@ -3,9 +3,6 @@ bin/
 lib/
 models/
 .setup-*/
-.venv/
-__pycache__/
-*.pyc
 *.wav
 *.opus
 *.log

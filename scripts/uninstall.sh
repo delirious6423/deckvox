@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Remove Deckvox user services and desktop launcher.
-# Models and config are kept unless --purge-models / --purge-config are passed.
+# Download model weights, config, and voice profile are kept unless purge flags are passed.
 PURGE_MODELS=0
 PURGE_CONFIG=0
 PURGE_BINARIES=0
@@ -14,8 +14,8 @@ for arg in "$@"; do
     -h|--help)
       echo "Usage: $0 [--purge-models] [--purge-config] [--purge-binaries]"
       echo "Removes Deckvox systemd user units and the toggle .desktop launcher."
-      echo "  --purge-models    also delete ./models (downloaded ASR/VAD weights)"
-      echo "  --purge-config    also delete ~/.config/deckvox/config.toml"
+      echo "  --purge-models    also delete ./models (downloaded ASR/VAD/speaker weights)"
+      echo "  --purge-config    also delete ~/.config/deckvox/config.toml and voice_profile.json"
       echo "  --purge-binaries  also delete bin/ and lib/ for a release install (never a source checkout)"
       exit 0
       ;;
@@ -65,10 +65,14 @@ if [[ "${PURGE_MODELS}" == "1" && -d "${PROJECT_DIR}/models" ]]; then
   echo "Removed ${PROJECT_DIR}/models"
   removed=$((removed + 1))
 fi
-if [[ "${PURGE_CONFIG}" == "1" && -f "${CONFIG_DIR}/config.toml" ]]; then
-  rm -f "${CONFIG_DIR}/config.toml"
-  echo "Removed ${CONFIG_DIR}/config.toml"
-  removed=$((removed + 1))
+if [[ "${PURGE_CONFIG}" == "1" ]]; then
+  for cfg_path in "${CONFIG_DIR}/config.toml" "${CONFIG_DIR}/voice_profile.json"; do
+    if [[ -f "${cfg_path}" ]]; then
+      rm -f "${cfg_path}"
+      echo "Removed ${cfg_path}"
+      removed=$((removed + 1))
+    fi
+  done
 fi
 if [[ "${PURGE_BINARIES}" == "1" ]]; then
   if [[ -f "${PROJECT_DIR}/CMakeLists.txt" || -d "${PROJECT_DIR}/src" || -d "${PROJECT_DIR}/.git" ]]; then

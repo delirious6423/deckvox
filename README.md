@@ -2,12 +2,12 @@
 
 **Deckvox** (`v0.4.0`) is a fully offline, local-first **OpenAI-compatible ASR server** and **hardware-triggered continuous voice dictation & command daemon**, written in native **C++17**. It has no Python, virtualenv, QML, or `/usr` sniffing requirements.
 
-The ASR and VAD engines use **[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)** + **ggml** through a dynamically loaded `libtranscribe.so`, with **Cohere Transcribe 2.0 Nano GGUF Q6_K** as the default speech model and **Silero VAD v6.2 F32 GGUF** for voice activity detection. Audio capture/decoding uses PipeWire (`pw-record`) and `ffmpeg`; the HUD uses native Wayland LayerShell with dynamically loaded Cairo/Pango.
+The ASR and VAD engines use **[transcribe.cpp](https://github.com/handy-computer/transcribe.cpp)** + **ggml** through a dynamically loaded `libtranscribe.so`, with **Cohere Transcribe 2.0 Nano GGUF Q6_K** as the default speech model and **Silero VAD v6.2 F32 GGUF** for voice activity detection. Optional personalized speaker verification uses a lazily loaded **CAM++ speaker embedding** model via **sherpa-onnx** + ONNX Runtime. Audio capture/decoding uses PipeWire (`pw-record`) and `ffmpeg`; the HUD uses native Wayland LayerShell with dynamically loaded Cairo/Pango; Chinese script conversion uses bundled OpenCC dictionaries.
 
 ## Highlights
 - **Native C++ runtime (`v0.4.0`):** `deckvox` CLI, `deckvox-server` HTTP server, `deckvox-daemon` dictation daemon, and `deckvox-hud` native Wayland overlay. No Python/QML runtime or virtualenv.
 - **Low-RAM native footprint:** lazy ASR loading + idle auto-unload, idle mic close, and idle HUD close. Target active RAM is **~500–700 MB** (Q6_K weights are ~400–420 MB, memory-mapped), idle RAM **~20–40 MB**.
-- **Pinned, verified downloads:** `scripts/setup.sh` fetches `transcribe.cpp` v0.6.0 runtime, Silero VAD GGUF, and Cohere Transcribe 2.0 Nano GGUF with pinned byte sizes and SHA-256 checks, staged downloads, and atomic installs. Partial/corrupt downloads never replace good files.
+- **Pinned, verified downloads:** `scripts/setup.sh` fetches the pinned `transcribe.cpp` v0.6.0 runtime, Cohere Transcribe 2.0 Nano GGUF, Silero VAD GGUF, and optional sherpa-onnx/CAM++ speaker-verification assets with pinned byte sizes and SHA-256 checks, staged downloads, and atomic installs. Partial/corrupt downloads never replace good files.
 - **Default model Cohere Transcribe 2.0 Nano Q6_K:** select `Q8_0` or `Q4_K_M` with `VOICE_ASR_MODEL` during setup and `[server] asr_model` / `VOICE_ASR_MODEL` at runtime.
 - **Native Wayland HUD only:** fixed `960×224` ARGB LayerShell overlay with Cairo/Pango text, live 4-bar RMS meter, muted-mic warning, and thumb-friendly `↻ Paste` / `✕ Clear` pills. If Wayland is unavailable it logs a warning and uses desktop notifications instead; there is no QML fallback.
 - **Personalized voice profile (optional speaker gate):** enroll your voice once (from microphone or WAV) and the daemon compares each speech segment's CAM++ speaker embedding against your profile before ASR, dropping background voices/noise that don't match. The speaker model/runtime is lazily loaded only when a profile exists.
@@ -28,15 +28,18 @@ Release archives and a source install use this layout:
   bin/deckvox-daemon
   bin/deckvox-hud
   lib/libtranscribe.so          # transcribe.cpp + ggml runtime
+  lib/libsherpa-onnx-c-api.so   # optional speaker-verification runtime
+  lib/libonnxruntime.so         # ONNX Runtime backend for sherpa-onnx
   models/cohere-transcribe-2.0-nano-Q6_K.gguf
   models/silero-vad-v6.2-F32.gguf
+  models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
   scripts/setup.sh
   scripts/install-user-service.sh
   scripts/dictate-toggle.sh
   scripts/uninstall.sh
 ```
 
-`deckvox-server`/`deckvox-daemon`/`deckvox` look for `libtranscribe.so` in sibling `lib/`, their own directory, vendor paths, and `TRANSCRIBE_LIB`; models resolve from sibling `models/` or `VOICE_MODELS_DIR`.
+`deckvox-server`/`deckvox-daemon`/`deckvox` look for `libtranscribe.so` in sibling `lib/`, their own directory, vendor paths, and `TRANSCRIBE_LIB`; models resolve from sibling `models/` or `VOICE_MODELS_DIR`. Speaker verification uses `libsherpa-onnx-c-api.so` from sibling `lib/`/vendor paths or `SPEAKER_LIB`, and `speaker_model` under the resolved models directory (override with `DICTATION_SPEAKER_MODEL`).
 
 ## Measured / Target Footprint
 | Mode | ASR Server RAM | Daemon + VAD RAM | HUD Overlay | Mic (`pw-record`) | GPU Usage |
@@ -44,12 +47,14 @@ Release archives and a source install use this layout:
 | **Idle (default)** | ~15–30 MB (model unloaded) | ~20–40 MB | 0 MB (auto-closed) | 0 MB (auto-closed) | **0%** |
 | **Active dictation** | ~500–700 MB total (Q6_K ~400–420 MB weights) | ~20–60 MB | ~20–40 MB when visible | ~9 MB | **0%** |
 
+An enrolled voice profile adds the lazily loaded CAM++ model and ONNX Runtime only when the daemon first evaluates a speech segment; without a profile, no speaker runtime or model is loaded.
+
 ## Requirements
 - Linux x86_64 (Steam Deck Desktop Mode / SteamOS) with Wayland for the HUD.
 - Runtime tools already present on SteamOS Desktop Mode: PipeWire (`pw-record`, `pw-play`), `ffmpeg`, a clipboard helper (`wl-copy`/`wl-paste`, KDE `dbus-send`/`qdbus`/`qdbus6`, or `xclip`/`xsel`), and optionally `kdotool`/`qdbus6`/`journalctl` for terminal-focused paste detection.
 - Access to `/dev/uinput` for auto-paste and `/dev/hidraw*` for Steam Deck hardware buttons/haptics (already granted to `deck` on SteamOS).
 - To build from source: a C++17 compiler (GCC or Clang), CMake ≥ 3.16, and `pthread`/`dl`. System Wayland/Cairo/Pango headers are **not** required to build; the HUD loads them dynamically at runtime.
-- Downloaded at setup time (not installed system-wide): transcribe.cpp runtime (~22 MB archive), Q6_K ASR model (~421 MB), Silero VAD (~1.2 MB), optional speaker-verification runtime (~10 MB archive) and CAM++ speaker embedding model (~28 MB).
+- Downloaded at setup time (not installed system-wide): transcribe.cpp runtime (~22 MB archive), Q6_K ASR model (~421 MB), Silero VAD (~1.2 MB), speaker-verification runtime (~10 MB archive), and CAM++ speaker embedding model (~28 MB). Use `SETUP_SPEAKER=0 bash scripts/setup.sh` to skip the optional speaker-verification assets.
 
 ## Quick Start
 
@@ -163,7 +168,7 @@ stitch_lowercase_continuation = true # lowercase Latin continuation after stripp
 history_size = 10             # runtime ring buffer size for `deckvox paste-last` / `history`
 restore_clipboard = true      # restore prior text/binary clipboard after pasting
 paste_shortcut = "auto"       # "auto" (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), "ctrl_v", or "ctrl_shift_v"
-chinese_variant = "s2twp"      # native OpenCC profile: "none", "s2t", "s2tw", "s2twp" (Taiwan phrases), "s2hk", "t2s"
+chinese_variant = "none"      # default "none"; recommended Taiwan profile: "s2twp" (also "s2t", "s2tw", "s2hk", "t2s")
 speaker_model = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx" # CAM++ speaker embedding model (under models_dir)
 voice_profile = ""            # "" = auto ~/.config/deckvox/voice_profile.json if present; "none" disables; or explicit path
 voice_profile_threshold = 0.35 # cosine similarity threshold for the voice-profile gate (0.0-1.0; omit for profile default)
@@ -220,7 +225,9 @@ To reduce background voices/noise in loud rooms, enroll your own voice once:
 systemctl --user restart deckvox-daemon.service
 ```
 
-The profile is saved to `~/.config/deckvox/voice_profile.json` and auto-loaded by the daemon if present. Each captured speech segment is scored with the bundled CAM++ speaker embedding model against your profile; below-threshold segments (background speech, TV/music/noise) are skipped before ASR and logged as ignored. If the speaker model/library is missing or a clip is too short to evaluate, the gate fails open so normal dictation keeps working. Tune with `--threshold` on enrollment or `voice_profile_threshold` in config: default `0.35`; lower (e.g. `0.25`) accepts more variations, higher (e.g. `0.45`) is stricter. Set `voice_profile = "none"` to disable.
+The profile is saved to `~/.config/deckvox/voice_profile.json` and auto-loaded by the daemon if present (override with `[dictation] voice_profile` / `DICTATION_VOICE_PROFILE`; set `"none"` to disable). Each captured speech segment is scored with the bundled CAM++ speaker embedding model against your profile; below-threshold segments (background speech, TV/music/noise) are skipped before ASR and logged as ignored. If the speaker model/library is missing or a clip is too short to evaluate, the gate fails open so normal dictation keeps working. Tune with `--threshold` on enrollment or `voice_profile_threshold` / `DICTATION_VOICE_PROFILE_THRESHOLD` in config: default `0.35`; lower (e.g. `0.25`) accepts more variations, higher (e.g. `0.45`) is stricter.
+
+Profile enrollment/test commands load the speaker runtime library and model from sibling `lib/`/models paths; override library discovery with `SPEAKER_LIB` or model path with `DICTATION_SPEAKER_MODEL` if you store them elsewhere. Restart `deckvox-daemon.service` after enrolling a new profile.
 
 > Note: this is speaker verification gating, not speech enhancement. In very loud environments, clear close-talk microphone placement/headset still improves ASR accuracy; the profile mainly prevents other voices and background speech from being transcribed or executing commands.
 
@@ -292,7 +299,7 @@ cmake --build build --parallel
 ctest --test-dir build --output-on-failure
 cmake --install build --prefix "$PWD"
 
-# Refresh pinned runtime/models (idempotent; verifies existing files)
+# Refresh pinned runtime/models (idempotent; verifies existing files; includes speaker assets)
 bash scripts/setup.sh
 
 # Regenerate systemd units for bin/deckvox-server and bin/deckvox-daemon
@@ -303,7 +310,7 @@ systemctl --user restart deckvox-server.service deckvox-daemon.service
 
 Legacy Python files are removed by the repository update; an old untracked `.venv/` directory can be deleted manually if it still exists (`rm -rf .venv`).
 
-To remove Deckvox, run `bash scripts/uninstall.sh` (add `--purge-models` / `--purge-config` / `--purge-binaries` as needed; `--purge-binaries` only removes `bin/` and `lib/` for non-source release installs).
+To remove Deckvox, run `bash scripts/uninstall.sh` (add `--purge-models` to delete downloaded ASR/VAD/speaker model weights, `--purge-config` to delete `config.toml` and `voice_profile.json`, and `--purge-binaries` to remove `bin/` and `lib/` for non-source release installs).
 
 > **Migration (Game Mode change):** existing users must rerun `bash scripts/install-user-service.sh`, then `systemctl --user daemon-reload`, `systemctl --user disable deckvox-server.service deckvox-daemon.service` (removes stale `default.target.wants` symlinks), `systemctl --user enable --now deckvox-server.service deckvox-daemon.service`, and `systemctl --user restart deckvox-server.service deckvox-daemon.service`. Verify symlinks exist under `~/.config/systemd/user/plasma-workspace.target.wants/` and none under `~/.config/systemd/user/default.target.wants/`.
 

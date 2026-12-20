@@ -19,7 +19,7 @@ if [[ "${#VOICE_PORT}" -gt 5 ]] || [[ ! "${VOICE_PORT}" =~ ^[1-9][0-9]*$ ]] || (
   exit 1
 fi
 
-# --- Shell-only host validators (no Python needed) ----------------------------------
+# --- Shell-only host validators ---------------------------------------------------
 is_ipv4() {
   local s="$1"
   [[ "${s}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1

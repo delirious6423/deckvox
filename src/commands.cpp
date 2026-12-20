@@ -163,7 +163,7 @@ std::string lower_ascii(std::string_view s) {
     return out;
 }
 
-// Collapse whitespace and lowercase, matching Python `" ".join(s.split()).lower()`.
+// Collapse whitespace and lowercase Unicode code points (command normalization).
 std::string collapse_ws_lower(std::string_view src) {
     std::string out;
     bool pending_space = false;
@@ -270,7 +270,7 @@ int parse_count(const std::string& token) {
     return it == words.end() ? -1 : it->second;
 }
 
-// Strip polite leading prefixes up to 3 times, mirroring the legacy regex.
+// Strip polite leading prefixes up to 3 times (bounded recursion).
 std::string strip_polite(const std::string& input) {
     std::string candidate = input;
     for (int iter = 0; iter < 3; ++iter) {

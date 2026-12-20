@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deckvox native C++ setup: fetch the pinned transcribe.cpp CPU runtime and
-# GGUF model assets, verify every download against pinned SHA-256 + byte size,
-# and install them in the native layout:
+# Deckvox native C++ setup: fetch the pinned transcribe.cpp CPU runtime,
+# GGUF model assets, and optional sherpa-onnx/CAM++ speaker-verification
+# assets, verify every download against pinned SHA-256 + byte size, and
+# install them in the native layout:
 #   <root>/bin/deckvox*
 #   <root>/lib/libtranscribe.so
 #   <root>/lib/libsherpa-onnx-c-api.so + libonnxruntime.so (speaker verification)
@@ -328,3 +329,9 @@ echo "Next steps:"
 echo "  bash \"${PROJECT_DIR}/scripts/install-user-service.sh\""
 echo "  systemctl --user daemon-reload"
 echo "  systemctl --user enable --now deckvox-server.service deckvox-daemon.service"
+if [[ "${WITH_SPEAKER}" == "1" ]]; then
+  echo ""
+  echo "Optional personalized voice profile (after services are running):"
+  echo "  \"${BIN_DIR}/deckvox\" voice enroll --record 10"
+  echo "  systemctl --user restart deckvox-daemon.service"
+fi

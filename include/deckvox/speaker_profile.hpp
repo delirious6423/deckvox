@@ -9,20 +9,25 @@
 
 namespace deckvox {
 
+// Personalized speaker profile saved as JSON at ~/.config/deckvox/voice_profile.json.
+// Enrollment averages L2-normalized CAM++ speaker embeddings; the daemon compares
+// each speech segment's embedding by cosine similarity against threshold.
 constexpr double kDefaultSpeakerThreshold = 0.35;
 
+// Auto-detected profile path: <config dir>/voice_profile.json.
 fs::path default_speaker_profile_path();
 
+// L2-normalize an embedding vector; returns zero vector unchanged if norm ~0.
 std::vector<float> normalize_embedding(std::vector<float> v);
 float cosine_similarity(const std::vector<float>& a, const std::vector<float>& b);
 
 struct SpeakerProfile {
-    std::string name = "default";
-    std::string model;
-    int dim = 0;
-    double threshold = kDefaultSpeakerThreshold;
-    int sample_count = 0;
-    std::vector<float> embedding;
+    std::string name = "default";   // human-readable profile label
+    std::string model;              // embedding model filename used for compatibility diagnostics
+    int dim = 0;                    // embedding vector dimension (192 for CAM++)
+    double threshold = kDefaultSpeakerThreshold; // cosine match threshold in [0, 1]
+    int sample_count = 0;           // total enrolled samples (16 kHz frames)
+    std::vector<float> embedding;   // L2-normalized speaker embedding
 
     bool load(const fs::path& path, std::string* error = nullptr);
     bool save(const fs::path& path, std::string* error = nullptr) const;
