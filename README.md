@@ -10,6 +10,8 @@ The ASR and VAD engines use **[transcribe.cpp](https://github.com/handy-computer
 - **Pinned, verified downloads:** `scripts/setup.sh` fetches `transcribe.cpp` v0.6.0 runtime, Silero VAD GGUF, and Cohere Transcribe 2.0 Nano GGUF with pinned byte sizes and SHA-256 checks, staged downloads, and atomic installs. Partial/corrupt downloads never replace good files.
 - **Default model Cohere Transcribe 2.0 Nano Q6_K:** select `Q8_0` or `Q4_K_M` with `VOICE_ASR_MODEL` during setup and `[server] asr_model` / `VOICE_ASR_MODEL` at runtime.
 - **Native Wayland HUD only:** fixed `960×224` ARGB LayerShell overlay with Cairo/Pango text, live 4-bar RMS meter, muted-mic warning, and thumb-friendly `↻ Paste` / `✕ Clear` pills. If Wayland is unavailable it logs a warning and uses desktop notifications instead; there is no QML fallback.
+- **Personalized voice profile (optional speaker gate):** enroll your voice once (from microphone or WAV) and the daemon compares each speech segment's CAM++ speaker embedding against your profile before ASR, dropping background voices/noise that don't match. The speaker model/runtime is lazily loaded only when a profile exists.
+- **Native Chinese conversion (Taiwan Traditional):** bundled OpenCC dictionaries convert ASR output from Simplified to Traditional Chinese with Taiwan phrases (`chinese_variant = "s2twp"`), plus `s2t`, `s2tw`, `s2hk`, and `t2s`, with no Python/OpenCC runtime.
 - **Steam Deck hardware controls:** `L4` default trigger (`hybrid` tap-to-latch / hold-to-talk modes), `R4` context-sensitive cancel/clear, optional preload button, HID trackpad haptics (`0x8F`), and hardware button diagnostics.
 - **Dictation features:** Silero VAD segmentation, adaptive segment coalescing/stitching, window-aware terminal paste (`Ctrl+Shift+V` in terminals vs `Ctrl+V` elsewhere via `kdotool`/KDE D-Bus/X11 `libX11`), binary-safe clipboard snapshot/restore (`image/png` etc. up to 8 MB), 10-item runtime history, bilingual English/Chinese voice commands and spoken punctuation, and deterministic `[vocabulary]` aliases.
 - **Hardened local server:** OpenAI-compatible API, OpenAI error envelope, Host/Origin guards, optional Bearer token (`VOICE_API_TOKEN`, required for non-loopback binds), compressed-upload and decoded-duration caps, `ffmpeg` timeout, and serialized `transcribe.cpp` inference.
@@ -47,7 +49,7 @@ Release archives and a source install use this layout:
 - Runtime tools already present on SteamOS Desktop Mode: PipeWire (`pw-record`, `pw-play`), `ffmpeg`, a clipboard helper (`wl-copy`/`wl-paste`, KDE `dbus-send`/`qdbus`/`qdbus6`, or `xclip`/`xsel`), and optionally `kdotool`/`qdbus6`/`journalctl` for terminal-focused paste detection.
 - Access to `/dev/uinput` for auto-paste and `/dev/hidraw*` for Steam Deck hardware buttons/haptics (already granted to `deck` on SteamOS).
 - To build from source: a C++17 compiler (GCC or Clang), CMake ≥ 3.16, and `pthread`/`dl`. System Wayland/Cairo/Pango headers are **not** required to build; the HUD loads them dynamically at runtime.
-- Downloaded at setup time (not installed system-wide): transcribe.cpp runtime (~22 MB archive), Q6_K ASR model (~421 MB), Silero VAD (~1.2 MB).
+- Downloaded at setup time (not installed system-wide): transcribe.cpp runtime (~22 MB archive), Q6_K ASR model (~421 MB), Silero VAD (~1.2 MB), optional speaker-verification runtime (~10 MB archive) and CAM++ speaker embedding model (~28 MB).
 
 ## Quick Start
 
@@ -56,8 +58,7 @@ Release archives and a source install use this layout:
 tar -xzf deckvox-v0.4.0-linux-x86_64-cpu.tar.gz
 cd deckvox-v0.4.0-linux-x86_64-cpu
 
-# 1. Fetch/verify the GGUF models into ./models (runtime lib is included in the archive;
-#    if missing, setup.sh also fetches the pinned transcribe.cpp runtime into ./lib)
+# 1. Fetch/verify the GGUF models and speaker assets (runtime libs may already be included)
 bash scripts/setup.sh
 
 # 2. Install Desktop Mode user services
@@ -81,8 +82,8 @@ ctest --test-dir build --output-on-failure
 # Install native binaries into ./bin
 cmake --install build --prefix "$PWD"
 
-# Download pinned runtime + GGUF models into ./lib and ./models
-bash scripts/setup.sh
+# Download pinned runtime + GGUF models + speaker profile assets into ./lib and ./models
+bash scripts/setup.sh   # SETUP_SPEAKER=0 skips optional speaker assets
 
 # Install and start user services
 bash scripts/install-user-service.sh
@@ -162,7 +163,10 @@ stitch_lowercase_continuation = true # lowercase Latin continuation after stripp
 history_size = 10             # runtime ring buffer size for `deckvox paste-last` / `history`
 restore_clipboard = true      # restore prior text/binary clipboard after pasting
 paste_shortcut = "auto"       # "auto" (Ctrl+Shift+V in terminals, Ctrl+V elsewhere), "ctrl_v", or "ctrl_shift_v"
-chinese_variant = "none"      # optional Chinese variant conversion profile ("none", "s2t", "s2tw", "s2twp", "s2hk", "t2s")
+chinese_variant = "s2twp"      # native OpenCC profile: "none", "s2t", "s2tw", "s2twp" (Taiwan phrases), "s2hk", "t2s"
+speaker_model = "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx" # CAM++ speaker embedding model (under models_dir)
+voice_profile = ""            # "" = auto ~/.config/deckvox/voice_profile.json if present; "none" disables; or explicit path
+voice_profile_threshold = 0.35 # cosine similarity threshold for the voice-profile gate (0.0-1.0; omit for profile default)
 debug_dump_dir = ""           # opt-in directory for VAD debug WAVs/segments ("" = off)
 server_url = "http://127.0.0.1:8765" # server base URL (VOICE_SERVER_URL env overrides)
 vad_model = "silero-vad-v6.2-F32.gguf" # Silero VAD GGUF path/name under models_dir
@@ -185,6 +189,40 @@ log_transcripts = false       # false = log only character counts; true = allow 
 - **Editing, recovery & abort:** `backspace` / `backspace N` / `退格兩次` / `刪掉三個字`, `delete word` / `delete 3 words` / `刪詞`, `delete that` / `scratch that` / `剛才講錯了` / `重講`, `paste last` / `re-paste` / `重貼上一句` / `貼上剛才那句`, `delete line` / `整行刪掉`, `undo` / `undo N` / `撤銷兩次`, `redo` / `重做`, `select all` / `全選`, `clear all` / `清空`, `cancel dictation` / `取消聽寫`.
 - **Clipboard, navigation & control:** `copy` / `複製`, `copy all` / `全部複製`, `cut` / `剪下`, `paste` / `貼上`, `save file` / `存檔`, `press enter` / `回車`/`送出`, `space` / `空白鍵`, `tab`, `escape`, `跳到開頭` / `跳到結尾`, `拉到最上面` / `拉到最下面`, `往上滑兩次` / `往下滑兩次`, `往左移三個字` / `往上移兩行`, `stop dictation` / `停止聽寫`.
 - **Spoken punctuation:** `new line` / `換行`, `new paragraph` / `新段落`, `comma` / `逗號`, `period` / `句號`, `question mark` / `問號`, `exclamation mark` / `驚嘆號`, `colon` / `冒號`, `semicolon` / `分號`, `ellipsis` / `省略號`, `open/close quote` / `左/右引號`, `open/close parenthesis` / `左/右括號`, `左/右書名號`.
+
+## Chinese Script Conversion (Simplified → Taiwan Traditional)
+Set `[dictation] chinese_variant` (or `DICTATION_CHINESE_VARIANT`) to convert ASR output natively using bundled OpenCC dictionaries:
+
+- `s2twp` — Simplified → Traditional Chinese with Taiwan standard phrases (recommended for Taiwan, e.g. `软件和内存测试。` → `軟體和記憶體測試。`)
+- `s2tw` — Traditional with Taiwan character variants
+- `s2t` — generic Traditional
+- `s2hk` — Hong Kong variants
+- `t2s` — Traditional → Simplified
+- `none` — no conversion
+
+Conversion applies to final transcripts and is also used when matching spoken Chinese voice commands. No Python or external OpenCC package is required.
+
+## Personalized Voice Profile (Speaker Gate)
+To reduce background voices/noise in loud rooms, enroll your own voice once:
+
+```bash
+# Record 10 seconds from the default PipeWire microphone (speak naturally)
+./bin/deckvox voice enroll --record 10
+
+# Or enroll from existing 16 kHz WAV recording(s)
+./bin/deckvox voice enroll my_voice_1.wav my_voice_2.wav --name me
+
+# Check the profile and test a sample (exit 0 = match, 1 = no match)
+./bin/deckvox voice test --record 5
+./bin/deckvox voice test someone_else.wav
+./bin/deckvox voice status
+
+systemctl --user restart deckvox-daemon.service
+```
+
+The profile is saved to `~/.config/deckvox/voice_profile.json` and auto-loaded by the daemon if present. Each captured speech segment is scored with the bundled CAM++ speaker embedding model against your profile; below-threshold segments (background speech, TV/music/noise) are skipped before ASR and logged as ignored. If the speaker model/library is missing or a clip is too short to evaluate, the gate fails open so normal dictation keeps working. Tune with `--threshold` on enrollment or `voice_profile_threshold` in config: default `0.35`; lower (e.g. `0.25`) accepts more variations, higher (e.g. `0.45`) is stricter. Set `voice_profile = "none"` to disable.
+
+> Note: this is speaker verification gating, not speech enhancement. In very loud environments, clear close-talk microphone placement/headset still improves ASR accuracy; the profile mainly prevents other voices and background speech from being transcribed or executing commands.
 
 ## ASR Server API
 
@@ -224,6 +262,11 @@ Use `./bin/deckvox` (or `bin/deckvox` inside an unpacked release):
 
 # Diagnose models, runtime library, tools, devices, permissions, services, and config
 ./bin/deckvox doctor
+
+# Personalized voice profile (enroll / test / status)
+./bin/deckvox voice enroll --record 10
+./bin/deckvox voice test clip.wav
+./bin/deckvox voice status
 
 # Monitor live Steam Deck buttons for 10 seconds
 ./bin/deckvox-daemon --test-buttons 10

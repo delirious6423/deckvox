@@ -481,6 +481,7 @@ public:
         if (cfg_.chinese_variant != "none" && !cfg_.chinese_variant.empty()) {
             (void)convert_chinese_variant("", cfg_.chinese_variant);
         }
+        init_speaker_gate();
         if (cfg_.live_preview) {
             log_warn("live_preview is not available in the native build; using final ASR only");
             cfg_.live_preview = false;
@@ -674,6 +675,78 @@ private:
 
     std::mutex debug_mu_;
     int debug_seq_ = 0;
+
+    // Personalized voice-profile gate (lazy neural speaker embedding model).
+    std::optional<SpeakerProfile> speaker_profile_;
+    std::unique_ptr<SpeakerEmbeddingExtractor> speaker_extractor_;
+    std::mutex speaker_mu_;
+    bool speaker_gate_warned_ = false;
+
+    void init_speaker_gate() {
+        if (cfg_.voice_profile_path.empty()) return;
+        std::error_code ec;
+        if (!fs::is_regular_file(cfg_.voice_profile_path, ec)) {
+            log_debug("No voice profile at " + cfg_.voice_profile_path.string() +
+                      "; speaker gate disabled");
+            return;
+        }
+        SpeakerProfile profile;
+        std::string err;
+        if (!profile.load(cfg_.voice_profile_path, &err)) {
+            log_warn("Voice profile disabled: " + err);
+            return;
+        }
+        if (cfg_.voice_profile_threshold >= 0.0) {
+            profile.threshold = std::clamp(cfg_.voice_profile_threshold, 0.0, 1.0);
+        }
+        speaker_profile_ = std::move(profile);
+        log_info("Voice profile loaded: " + speaker_profile_->name + " (" +
+                 std::to_string(speaker_profile_->dim) + " dims, threshold " +
+                 std::to_string(speaker_profile_->threshold) +
+                 "); speaker model loads lazily on first speech segment");
+    }
+
+    // Returns 1 = match, 0 = reject, -1 = unavailable/fail-open.
+    int check_speaker_gate(const std::vector<float>& samples, float* similarity) {
+        std::lock_guard<std::mutex> lock(speaker_mu_);
+        if (!speaker_profile_) return -1;
+        if (!speaker_extractor_) {
+            auto extractor = std::make_unique<SpeakerEmbeddingExtractor>();
+            std::string err;
+            if (!extractor->load(cfg_.speaker_model_path, &err)) {
+                if (!speaker_gate_warned_) {
+                    log_warn("Voice profile disabled: " + err);
+                    speaker_gate_warned_ = true;
+                }
+                speaker_profile_.reset();
+                return -1;
+            }
+            if (extractor->dim() != speaker_profile_->dim) {
+                if (!speaker_gate_warned_) {
+                    log_warn("Voice profile disabled: embedding dimension mismatch (profile=" +
+                             std::to_string(speaker_profile_->dim) + ", model=" +
+                             std::to_string(extractor->dim()) +
+                             "); re-run `deckvox voice enroll`");
+                    speaker_gate_warned_ = true;
+                }
+                speaker_profile_.reset();
+                return -1;
+            }
+            log_info("Speaker verification model loaded: " +
+                     fs::path(cfg_.speaker_model_path).filename().string() + " (dim=" +
+                     std::to_string(extractor->dim()) + ", lib=" + extractor->library_path() + ")");
+            speaker_extractor_ = std::move(extractor);
+        }
+        std::vector<float> emb;
+        std::string err;
+        if (!speaker_extractor_->extract(samples, &emb, &err)) {
+            log_debug("Speaker verification skipped: " + err);
+            return -1;
+        }
+        float sim = cosine_similarity(emb, speaker_profile_->embedding);
+        if (similarity) *similarity = sim;
+        return sim >= speaker_profile_->threshold ? 1 : 0;
+    }
 
     void enqueue_command(const std::string& cmd) {
         {
@@ -1738,6 +1811,22 @@ private:
 
             const std::vector<float>& samples = seg.samples;
             double dur_sec = static_cast<double>(samples.size()) / kSampleRate;
+            {
+                float similarity = 0.0f;
+                if (check_speaker_gate(samples, &similarity) == 0) {
+                    double threshold = 0.0;
+                    {
+                        std::lock_guard<std::mutex> lock(speaker_mu_);
+                        if (speaker_profile_) threshold = speaker_profile_->threshold;
+                    }
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "%.2f (threshold %.2f)", similarity, threshold);
+                    log_info(std::string("Ignored background/non-profile speech segment: voice match ") + buf);
+                    std::lock_guard<std::recursive_mutex> lock(mu_);
+                    decrement_pending_locked(&seg);
+                    continue;
+                }
+            }
             std::vector<float> asr_samples;
             if (cfg_.segment_pad_ms > 0) {
                 size_t pad_len = static_cast<size_t>(
@@ -2427,6 +2516,11 @@ private:
         if (worker_thread_.joinable()) worker_thread_.join();
         if (ondemand_thread_.joinable()) ondemand_thread_.join();
         if (warmup_thread_.joinable()) warmup_thread_.join();
+        {
+            std::lock_guard<std::mutex> lock(speaker_mu_);
+            speaker_extractor_.reset();
+            speaker_profile_.reset();
+        }
         hud_.close();
         kbd_.close();
         std::error_code ec;

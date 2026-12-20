@@ -22,10 +22,6 @@ std::string table_string(const ConfigTable& tbl, const std::string& key, const s
     return v.empty() ? def : v;
 }
 
-const ConfigTable* config_section(const ConfigTable& data, const std::string& name) {
-    return section_dict(data, name);
-}
-
 void log_bridge(transcribe_log_level level, const char* msg, void*) {
     if (!msg) return;
     std::string m = trim(msg);
@@ -140,6 +136,20 @@ fs::path resolve_vad_model_path(const ConfigTable& dictation_cfg, const ConfigTa
         if (it != dictation_cfg.end() && it->second.is_string()) raw = trim(it->second.s);
     }
     if (raw.empty()) raw = kDefaultVadModelFile;
+    fs::path p(raw);
+    if (p.is_absolute()) return p;
+    return models_dir / p;
+}
+
+fs::path resolve_speaker_model_path(const ConfigTable& dictation_cfg, const ConfigTable& server_cfg) {
+    fs::path models_dir = resolve_models_dir(dictation_cfg, server_cfg);
+    std::string raw;
+    if (auto ev = env_value("DICTATION_SPEAKER_MODEL")) raw = trim(*ev);
+    if (raw.empty()) {
+        auto it = dictation_cfg.find("speaker_model");
+        if (it != dictation_cfg.end() && it->second.is_string()) raw = trim(it->second.s);
+    }
+    if (raw.empty()) raw = kDefaultSpeakerModelFile;
     fs::path p(raw);
     if (p.is_absolute()) return p;
     return models_dir / p;

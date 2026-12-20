@@ -88,6 +88,33 @@ jobs:
             fi
           fi
 
+          # Optional speaker-verification runtime (model weights are fetched by setup.sh).
+          sherpa_asset="sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2"
+          sherpa_url="https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/${sherpa_asset}"
+          sherpa_sha="aa6c181dc00285bb56ad0c9d7dcce77e536d44e265f96cb87da29cc8761ab242"
+          sherpa_size="10803890"
+          curl -fSL --retry 3 -o "${stage_root}/${sherpa_asset}" "${sherpa_url}"
+          actual_size="$(stat -c %s "${stage_root}/${sherpa_asset}")"
+          [[ "${actual_size}" == "${sherpa_size}" ]] || {
+            echo "Speaker runtime size mismatch: ${actual_size} != ${sherpa_size}" >&2
+            exit 1
+          }
+          actual_sha="$(sha256sum "${stage_root}/${sherpa_asset}" | awk '{print $1}')"
+          [[ "${actual_sha}" == "${sherpa_sha}" ]] || {
+            echo "Speaker runtime SHA-256 mismatch: ${actual_sha} != ${sherpa_sha}" >&2
+            exit 1
+          }
+          mkdir -p "${stage_root}/sherpa"
+          tar -xjf "${stage_root}/${sherpa_asset}" -C "${stage_root}/sherpa"
+          for libname in libsherpa-onnx-c-api.so libonnxruntime.so; do
+            src_file="$(find "${stage_root}/sherpa" -type f -name "${libname}" -print -quit)"
+            if [[ -z "${src_file}" ]]; then
+              echo "Speaker runtime archive missing ${libname}" >&2
+              exit 1
+            fi
+            cp -a "${src_file}" "${stage}/lib/"
+          done
+
           touch "${stage}/models/.gitkeep"
           cp -a scripts "${stage}/scripts"
           chmod +x "${stage}/scripts/"*.sh

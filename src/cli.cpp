@@ -2,7 +2,9 @@
 
 #include "deckvox/common.hpp"
 #include "deckvox/config.hpp"
+#include "deckvox/daemon_helpers.hpp"
 #include "deckvox/engine.hpp"
+#include "deckvox/speaker_profile.hpp"
 
 #include "httplib.h"
 #include "json.hpp"
@@ -10,6 +12,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -693,6 +696,176 @@ int cmd_selftest(const std::string& url) {
     return rc;
 }
 
+// ---- personalized voice profile -------------------------------------------
+
+bool capture_mic_samples(double seconds, std::vector<float>* out, std::string* error) {
+    auto pw = which("pw-record");
+    if (!pw) {
+        if (error) *error = "'pw-record' not found on PATH";
+        return false;
+    }
+    std::string raw, err;
+    int rc = run_command({*pw, "--rate=16000", "--channels=1", "--format=s16", "-"}, &raw, &err,
+                         std::clamp(seconds, 1.0, 60.0));
+    // run_command returns 124 after intentionally ending the recording.
+    if (rc != 0 && rc != 124) {
+        if (error) *error = "pw-record failed (" + std::to_string(rc) + "): " + trim(err);
+        return false;
+    }
+    if (raw.size() < 32000) {
+        if (error) *error = "recorded audio is too short (need at least ~1 second)";
+        return false;
+    }
+    size_t usable = raw.size() - (raw.size() % 2);
+    out->clear();
+    out->reserve(usable / 2);
+    for (size_t i = 0; i + 1 < usable; i += 2) {
+        int16_t v = static_cast<int16_t>(static_cast<unsigned char>(raw[i]) |
+                                         (static_cast<unsigned char>(raw[i + 1]) << 8));
+        out->push_back(static_cast<float>(v) / 32768.0f);
+    }
+    return true;
+}
+
+int cmd_voice(const std::string& action, const fs::path& profile_path, const fs::path& model_path,
+              const std::string& name, std::optional<double> threshold,
+              std::optional<double> record_sec, const std::vector<fs::path>& files) {
+    if (action == "status") {
+        std::error_code ec;
+        std::cout << "Profile : " << profile_path.string()
+                  << (fs::is_regular_file(profile_path, ec) ? " (present)" : " (missing)") << "\n";
+        std::cout << "Model   : " << model_path.string()
+                  << (fs::is_regular_file(model_path, ec) ? " (present)" : " (missing)") << "\n";
+        SpeakerProfile p;
+        std::string err;
+        if (fs::is_regular_file(profile_path, ec)) {
+            if (p.load(profile_path, &err)) {
+                std::cout << "Name    : " << p.name << "\n"
+                          << "Dims    : " << p.dim << "\n"
+                          << "Threshold: " << p.threshold
+                          << (threshold ? " (config override " + std::to_string(*threshold) + ")"
+                                        : "")
+                          << "\n"
+                          << "Samples : " << p.sample_count << "\n";
+            } else {
+                std::cerr << "ERROR: " << err << "\n";
+                return 1;
+            }
+        }
+        return 0;
+    }
+    if (action != "enroll" && action != "test") {
+        std::cerr << "error: unknown voice action '" << action << "' (expected enroll, test, status)\n";
+        return 2;
+    }
+    if (action == "enroll" && files.empty() && !record_sec) {
+        std::cerr << "error: voice enroll requires WAV file(s) or --record SECONDS\n";
+        return 2;
+    }
+    if (action == "test" && files.empty() && !record_sec) {
+        std::cerr << "error: voice test requires a WAV file or --record SECONDS\n";
+        return 2;
+    }
+    SpeakerEmbeddingExtractor extractor;
+    std::string err;
+    if (!extractor.load(model_path, &err)) {
+        std::cerr << "error: " << err << "\n";
+        return 1;
+    }
+    std::vector<std::vector<float>> clips;
+    for (const auto& f : files) {
+        std::vector<float> samples;
+        if (!read_wav_mono_16k(f, &samples, &err)) {
+            std::cerr << "error: " << f.string() << ": " << err << "\n";
+            return 1;
+        }
+        clips.push_back(std::move(samples));
+    }
+    if (record_sec) {
+        std::vector<float> samples;
+        std::cerr << "Recording " << *record_sec << "s from default PipeWire source...\n";
+        if (!capture_mic_samples(*record_sec, &samples, &err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        clips.push_back(std::move(samples));
+    }
+    if (action == "enroll") {
+        if (threshold && (!std::isfinite(*threshold) || *threshold < 0.0 || *threshold > 1.0)) {
+            std::cerr << "error: --threshold must be between 0.0 and 1.0\n";
+            return 2;
+        }
+        std::vector<float> sum;
+        long long total_samples = 0;
+        int used_clips = 0;
+        for (size_t i = 0; i < clips.size(); ++i) {
+            std::vector<float> emb;
+            if (!extractor.extract(clips[i], &emb, &err)) {
+                std::cerr << "warning: clip " << (i + 1) << " skipped: " << err << "\n";
+                continue;
+            }
+            if (sum.empty()) sum.assign(emb.size(), 0.0f);
+            if (sum.size() != emb.size()) {
+                std::cerr << "error: embedding dimension mismatch within enrollment\n";
+                return 1;
+            }
+            double weight = static_cast<double>(std::max<size_t>(1, clips[i].size()));
+            for (size_t j = 0; j < emb.size(); ++j)
+                sum[j] += static_cast<float>(emb[j] * weight);
+            total_samples += static_cast<long long>(clips[i].size());
+            ++used_clips;
+        }
+        if (used_clips == 0) {
+            std::cerr << "error: no usable speech clips for enrollment (" << err << ")\n";
+            return 1;
+        }
+        SpeakerProfile profile;
+        profile.name = name;
+        profile.model = model_path.filename().string();
+        profile.dim = extractor.dim();
+        profile.threshold = threshold.value_or(kDefaultSpeakerThreshold);
+        profile.sample_count = static_cast<int>(std::min<long long>(total_samples, INT32_MAX));
+        profile.embedding = normalize_embedding(std::move(sum));
+        if (!profile.save(profile_path, &err)) {
+            std::cerr << "error: " << err << "\n";
+            return 1;
+        }
+        std::cout << "Enrolled voice profile '" << profile.name << "' from " << used_clips
+                  << " clip(s) (" << (static_cast<double>(total_samples) / kSampleRate)
+                  << "s speech), dim=" << profile.dim << ", threshold=" << profile.threshold
+                  << "\nSaved: " << profile_path.string() << "\n";
+        return 0;
+    }
+    // test
+    SpeakerProfile profile;
+    if (!profile.load(profile_path, &err)) {
+        std::cerr << "error: " << err << "\nRun `deckvox voice enroll --record 10` first.\n";
+        return 1;
+    }
+    double thr = threshold.value_or(profile.threshold);
+    bool all_ok = true;
+    for (size_t i = 0; i < clips.size(); ++i) {
+        std::vector<float> emb;
+        if (!extractor.extract(clips[i], &emb, &err)) {
+            std::cerr << "Clip " << (i + 1) << ": ERROR: " << err << "\n";
+            all_ok = false;
+            continue;
+        }
+        if (emb.size() != profile.embedding.size()) {
+            std::cerr << "Clip " << (i + 1) << ": ERROR: profile dimension mismatch; re-enroll\n";
+            all_ok = false;
+            continue;
+        }
+        float sim = cosine_similarity(emb, profile.embedding);
+        bool match = sim >= thr;
+        std::cout << "Clip " << (i + 1) << ": similarity=" << std::fixed << std::setprecision(3)
+                  << sim << " threshold=" << thr << " -> " << (match ? "MATCH" : "NO MATCH")
+                  << "\n";
+        if (!match) all_ok = false;
+    }
+    return all_ok ? 0 : 1;
+}
+
 int cmd_config() {
     fs::path path = config_path();
     std::error_code ec;
@@ -1051,7 +1224,8 @@ int cmd_ptt(const std::string& url, const std::string& chat_url, const std::stri
 void print_usage() {
     std::cout << "Usage: deckvox [--version] [--url URL] <command> [options]\n"
                  "Commands: health, load, unload, toggle, cancel, paste-last, history [--json],\n"
-                 "          transcribe <audio>, ptt, selftest, config [check], doctor\n";
+                 "          transcribe <audio>, ptt, selftest, voice <enroll|test|status>,\n"
+                 "          config [check], doctor\n";
 }
 
 }  // namespace
@@ -1122,6 +1296,81 @@ int run_cli(int argc, char** argv) {
             std::cerr << "error: invalid config action '" << args[pos] << "' (expected: check)\n";
             return 2;
         }
+    }
+    if (cmd == "voice") {
+        if (pos >= args.size()) {
+            std::cerr << "error: voice requires an action (enroll, test, status)\n";
+            return 2;
+        }
+        std::string action = args[pos++];
+        DaemonConfig dcfg;
+        try {
+            dcfg = load_daemon_config();
+        } catch (const std::exception& e) {
+            std::cerr << "error: " << e.what() << "\n";
+            return 1;
+        }
+        fs::path profile = default_speaker_profile_path();
+        fs::path model = dcfg.speaker_model_path;
+        std::string name = "default";
+        std::optional<double> threshold;
+        std::optional<double> record_sec;
+        std::vector<fs::path> files;
+        while (pos < args.size()) {
+            const std::string& a = args[pos];
+            auto need = [&](const std::string& opt) -> std::optional<std::string> {
+                if (pos + 1 >= args.size()) {
+                    std::cerr << "error: " << opt << " requires a value\n";
+                    return std::nullopt;
+                }
+                return args[++pos];
+            };
+            if (a == "--profile") {
+                auto v = need(a);
+                if (!v) return 2;
+                profile = fs::path(expand_user(*v));
+            } else if (a == "--model") {
+                auto v = need(a);
+                if (!v) return 2;
+                model = fs::path(expand_user(*v));
+            } else if (a == "--name") {
+                auto v = need(a);
+                if (!v) return 2;
+                name = *v;
+            } else if (a == "--threshold") {
+                auto v = need(a);
+                if (!v) return 2;
+                try {
+                    size_t used = 0;
+                    double val = std::stod(*v, &used);
+                    if (used != v->size() || !std::isfinite(val)) throw std::invalid_argument("bad");
+                    threshold = val;
+                } catch (...) {
+                    std::cerr << "error: invalid --threshold value: " << *v << "\n";
+                    return 2;
+                }
+            } else if (a == "--record") {
+                auto v = need(a);
+                if (!v) return 2;
+                try {
+                    size_t used = 0;
+                    double val = std::stod(*v, &used);
+                    if (used != v->size() || !std::isfinite(val) || val <= 0.0)
+                        throw std::invalid_argument("bad");
+                    record_sec = val;
+                } catch (...) {
+                    std::cerr << "error: invalid --record seconds: " << *v << "\n";
+                    return 2;
+                }
+            } else if (!a.empty() && a[0] == '-') {
+                std::cerr << "error: unknown voice option '" << a << "'\n";
+                return 2;
+            } else {
+                files.emplace_back(expand_user(a));
+            }
+            ++pos;
+        }
+        return cmd_voice(action, profile, model, name, threshold, record_sec, files);
     }
     if (cmd == "health") return cmd_health(url);
     if (cmd == "load") return cmd_load(url);

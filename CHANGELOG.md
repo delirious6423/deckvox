@@ -4,6 +4,14 @@ All notable changes to **Deckvox** are documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Native OpenCC-compatible Chinese script conversion (`s2twp`, `s2tw`, `s2t`, `s2hk`, `t2s`) bundled as dictionary tables in `src/chinese_tables.inc` backed by `src/chinese.cpp`; Taiwan Traditional phrase conversion now works without Python/OpenCC runtime.
+- Optional personalized voice profile / speaker gate: `deckvox voice enroll|test|status`, CAM++ speaker embedding via pinned sherpa-onnx runtime/model, profile stored at `~/.config/deckvox/voice_profile.json`, and daemon-side background-speaker filtering before ASR.
+- `scripts/setup.sh` downloads pinned speaker runtime + speaker embedding model (`SETUP_SPEAKER=0` skips); config/env keys `speaker_model`, `voice_profile`, `voice_profile_threshold`; installer forwards matching `DICTATION_*` env vars.
+- Third-party attributions/license texts for OpenCC dictionaries, sherpa-onnx, and 3D-Speaker CAM++.
+
 ## [0.4.0] - 2026-12-20
 
 ### Changed

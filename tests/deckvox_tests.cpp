@@ -408,6 +408,56 @@ void test_daemon_helpers() {
         check_eq(apply_vocabulary_aliases("deck voxels deck vox", vocab), "deck voxels Deckvox",
                  "vocabulary ascii word boundaries");
     }
+    // Chinese script conversion profiles (bundled OpenCC dictionaries).
+    {
+        check_eq(convert_chinese_variant("软件和内存测试。", "s2twp"), "軟體和記憶體測試。",
+                 "chinese s2twp phrases");
+        check_eq(convert_chinese_variant("鼠标和键盘", "s2twp"), "滑鼠和鍵盤", "chinese s2twp input");
+        check_eq(convert_chinese_variant("台湾", "s2twp"), "臺灣", "chinese s2twp variant");
+        check_eq(convert_chinese_variant("视频", "s2twp"), "影片", "chinese s2twp video");
+        check_eq(convert_chinese_variant("软件和内存测试。", "s2tw"), "軟件和內存測試。",
+                 "chinese s2tw");
+        check_eq(convert_chinese_variant("里面", "s2tw"), "裡面", "chinese s2tw variant");
+        check_eq(convert_chinese_variant("软件和内存测试。", "s2t"), "軟件和內存測試。",
+                 "chinese s2t");
+        check_eq(convert_chinese_variant("台湾", "s2hk"), "台灣", "chinese s2hk variant");
+        check_eq(convert_chinese_variant("語音識別測試。", "t2s"), "语音识别测试。",
+                 "chinese t2s");
+        check_eq(convert_chinese_variant("测试 VIDEO 内存", "s2twp"), "測試 VIDEO 記憶體",
+                 "chinese preserves ASCII");
+        check_eq(convert_chinese_variant("测试", "none"), "测试", "chinese none unchanged");
+        check_eq(convert_chinese_variant("测试", "bogus"), "测试", "chinese unknown unchanged");
+    }
+    // Speaker profile normalization/similarity and JSON roundtrip.
+    {
+        auto n = normalize_embedding({3.0f, 4.0f});
+        check(std::fabs(n[0] - 0.6f) < 1e-6f && std::fabs(n[1] - 0.8f) < 1e-6f,
+              "speaker normalize embedding");
+        check(std::fabs(cosine_similarity({1.0f, 0.0f}, {1.0f, 0.0f}) - 1.0f) < 1e-6f,
+              "speaker cosine identical");
+        check(std::fabs(cosine_similarity({1.0f, 0.0f}, {0.0f, 1.0f})) < 1e-6f,
+              "speaker cosine orthogonal");
+        fs::path tmp = fs::temp_directory_path() / ("deckvox_voice_" + std::to_string(::getpid()));
+        fs::create_directories(tmp);
+        SpeakerProfile p;
+        p.name = "tester";
+        p.model = "model.onnx";
+        p.dim = 2;
+        p.threshold = 0.4;
+        p.sample_count = 1234;
+        p.embedding = normalize_embedding({3.0f, 4.0f});
+        std::string err;
+        fs::path path = tmp / "voice_profile.json";
+        check(p.save(path, &err), "speaker profile save: " + err);
+        SpeakerProfile q;
+        check(q.load(path, &err), "speaker profile load: " + err);
+        check_eq(q.name, "tester", "speaker profile name");
+        check_eq(q.dim, 2, "speaker profile dim");
+        check_eq(q.sample_count, 1234, "speaker profile count");
+        check(std::fabs(cosine_similarity(p.embedding, q.embedding) - 1.0f) < 1e-5f,
+              "speaker profile embedding roundtrip");
+        fs::remove_all(tmp);
+    }
     // Terminal class detection.
     {
         check(is_terminal_window_class("konsole org.kde.konsole"), "terminal konsole");

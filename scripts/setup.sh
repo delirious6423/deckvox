@@ -6,11 +6,14 @@ set -euo pipefail
 # and install them in the native layout:
 #   <root>/bin/deckvox*
 #   <root>/lib/libtranscribe.so
+#   <root>/lib/libsherpa-onnx-c-api.so + libonnxruntime.so (speaker verification)
 #   <root>/models/cohere-transcribe-2.0-nano-Q6_K.gguf
 #   <root>/models/silero-vad-v6.2-F32.gguf
+#   <root>/models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx
 #
 # Set VOICE_ASR_MODEL to Q6_K (default), Q8_0, or Q4_K_M to choose the ASR
-# quantization. VOICE_MODELS_DIR overrides the models directory.
+# quantization. VOICE_MODELS_DIR overrides the models directory. Set
+# SETUP_SPEAKER=0 to skip the optional personalized-voice-profile assets.
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BIN_DIR="${PROJECT_DIR}/bin"
@@ -26,6 +29,16 @@ VAD_NAME="silero-vad-v6.2-F32.gguf"
 VAD_URL="https://huggingface.co/handy-computer/silero-vad-v6.2-gguf/resolve/main/${VAD_NAME}"
 VAD_SHA256="0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6"
 VAD_SIZE="1241056"
+
+SPEAKER_MODEL_NAME="3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+SPEAKER_MODEL_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/${SPEAKER_MODEL_NAME}"
+SPEAKER_MODEL_SHA256="53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b"
+SPEAKER_MODEL_SIZE="28281165"
+SHERPA_ASSET="sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2"
+SHERPA_URL="https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/${SHERPA_ASSET}"
+SHERPA_SHA256="aa6c181dc00285bb56ad0c9d7dcce77e536d44e265f96cb87da29cc8761ab242"
+SHERPA_SIZE="10803890"
+WITH_SPEAKER="${SETUP_SPEAKER:-1}"
 
 case "$(printf '%s' "${VOICE_ASR_MODEL:-Q6_K}" | tr '[:upper:]' '[:lower:]')" in
   q6_k|q6|default|cohere-transcribe-2.0-nano-q6_k.gguf)
@@ -204,6 +217,42 @@ install_runtime() {
   STAGING_DIR=""
 }
 
+install_speaker_runtime() {
+  if [[ -s "${LIB_DIR}/libsherpa-onnx-c-api.so" && -s "${LIB_DIR}/libonnxruntime.so" ]]; then
+    echo "==> Speaker verification runtime already present: ${LIB_DIR}/libsherpa-onnx-c-api.so"
+    return 0
+  fi
+
+  STAGING_DIR="$(mktemp -d "${PROJECT_DIR}/.setup-speaker-XXXXXX")"
+  local archive="${STAGING_DIR}/${SHERPA_ASSET}"
+  download_pinned "sherpa-onnx speaker runtime ${SHERPA_ASSET}" "${SHERPA_URL}" \
+    "${SHERPA_SHA256}" "${SHERPA_SIZE}" "${archive}"
+
+  mkdir -p "${STAGING_DIR}/extract"
+  if ! tar -xjf "${archive}" -C "${STAGING_DIR}/extract"; then
+    echo "ERROR: failed to extract ${SHERPA_ASSET}" >&2
+    return 1
+  fi
+
+  local name src tmp
+  for name in libsherpa-onnx-c-api.so libonnxruntime.so; do
+    src="$(find "${STAGING_DIR}/extract" -type f -name "${name}" -print -quit 2>/dev/null || true)"
+    if [[ -z "${src}" ]]; then
+      echo "ERROR: ${SHERPA_ASSET} did not contain ${name}" >&2
+      return 1
+    fi
+    mkdir -p "${LIB_DIR}"
+    tmp="${LIB_DIR}/.${name}.part.$$"
+    rm -f "${tmp}"
+    cp -a "${src}" "${tmp}"
+    mv -f "${tmp}" "${LIB_DIR}/${name}"
+  done
+  echo "==> Installed speaker verification runtime: ${LIB_DIR}/libsherpa-onnx-c-api.so"
+
+  rm -rf "${STAGING_DIR}"
+  STAGING_DIR=""
+}
+
 install_built_binaries() {
   local found=0
   local bin
@@ -246,12 +295,23 @@ if [[ -d "${MODELS_DIR}/${ASR_NAME}" ]]; then
   echo "ERROR: ${MODELS_DIR}/${ASR_NAME} is a directory; refusing to overwrite it" >&2
   exit 1
 fi
+if [[ "${WITH_SPEAKER}" == "1" && -d "${MODELS_DIR}/${SPEAKER_MODEL_NAME}" ]]; then
+  echo "ERROR: ${MODELS_DIR}/${SPEAKER_MODEL_NAME} is a directory; refusing to overwrite it" >&2
+  exit 1
+fi
 
 install_runtime
 download_pinned "Silero VAD ${VAD_NAME}" "${VAD_URL}" "${VAD_SHA256}" "${VAD_SIZE}" \
   "${MODELS_DIR}/${VAD_NAME}"
 download_pinned "ASR model ${ASR_NAME}" "${ASR_URL}" "${ASR_SHA256}" "${ASR_SIZE}" \
   "${MODELS_DIR}/${ASR_NAME}"
+if [[ "${WITH_SPEAKER}" == "1" ]]; then
+  install_speaker_runtime
+  download_pinned "Speaker embedding model ${SPEAKER_MODEL_NAME}" "${SPEAKER_MODEL_URL}" \
+    "${SPEAKER_MODEL_SHA256}" "${SPEAKER_MODEL_SIZE}" "${MODELS_DIR}/${SPEAKER_MODEL_NAME}"
+else
+  echo "==> Skipping speaker verification assets (SETUP_SPEAKER=${WITH_SPEAKER})"
+fi
 install_built_binaries
 
 echo ""
@@ -259,6 +319,10 @@ echo "Setup complete."
 echo "  Runtime : ${LIB_DIR}/libtranscribe.so"
 echo "  Models  : ${MODELS_DIR}/${ASR_NAME}"
 echo "            ${MODELS_DIR}/${VAD_NAME}"
+if [[ "${WITH_SPEAKER}" == "1" ]]; then
+  echo "            ${MODELS_DIR}/${SPEAKER_MODEL_NAME}"
+  echo "  Speaker : ${LIB_DIR}/libsherpa-onnx-c-api.so"
+fi
 echo ""
 echo "Next steps:"
 echo "  bash \"${PROJECT_DIR}/scripts/install-user-service.sh\""

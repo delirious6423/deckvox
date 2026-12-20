@@ -17,6 +17,8 @@ namespace fs = std::filesystem;
 
 constexpr const char* kDefaultAsrModelFile = "cohere-transcribe-2.0-nano-Q6_K.gguf";
 constexpr const char* kDefaultVadModelFile = "silero-vad-v6.2-F32.gguf";
+constexpr const char* kDefaultSpeakerModelFile =
+    "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
 constexpr const char* kTranscribeReleaseVersion = "0.6.0";
 constexpr const char* kTranscribeAsset =
     "transcribe-native-0.6.0-linux-x86_64-cpu-vulkan.tar.gz";
@@ -39,6 +41,8 @@ fs::path resolve_asr_model_path(const std::map<std::string, struct ConfigValue>&
                                 const std::map<std::string, struct ConfigValue>& server_cfg);
 fs::path resolve_vad_model_path(const std::map<std::string, struct ConfigValue>& dictation_cfg,
                                 const std::map<std::string, struct ConfigValue>& server_cfg);
+fs::path resolve_speaker_model_path(const std::map<std::string, struct ConfigValue>& dictation_cfg,
+                                    const std::map<std::string, struct ConfigValue>& server_cfg);
 std::optional<fs::path> resolve_transcribe_library();
 std::string engine_model_id(const fs::path& model_path);
 

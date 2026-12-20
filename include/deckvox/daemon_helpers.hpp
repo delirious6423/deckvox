@@ -1,7 +1,9 @@
 #pragma once
 
+#include "deckvox/chinese.hpp"
 #include "deckvox/config.hpp"
 #include "deckvox/engine.hpp"
+#include "deckvox/speaker_profile.hpp"
 
 #include <array>
 #include <atomic>
@@ -37,6 +39,8 @@ struct DaemonConfig {
     fs::path chime_off;
     fs::path vad_model_path;
     fs::path asr_model_path;
+    fs::path speaker_model_path;
+    fs::path voice_profile_path;
 
     std::string server_url = "http://127.0.0.1:8765";
     std::string api_token;
@@ -50,6 +54,8 @@ struct DaemonConfig {
     std::string language;
     std::string debug_dump_dir;
     std::string model_preview_dir;
+
+    double voice_profile_threshold = -1.0;  // <0 = use profile's stored threshold
 
     bool hud_enabled = true;
     bool live_preview = false;
@@ -127,7 +133,6 @@ std::string join_stitched_transcripts(const std::vector<std::pair<std::string, s
 std::string format_preview_text(const std::string& raw, int max_chars = 90);
 std::string apply_vocabulary_aliases(const std::string& text,
                                      const std::map<std::string, std::string>& vocab);
-std::string convert_chinese_variant(const std::string& text, const std::string& variant);
 
 // ---- Steam Deck HID / haptics --------------------------------------------
 constexpr const char* kSteamDeckHidId = "0003:000028DE:00001205";

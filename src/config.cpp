@@ -146,7 +146,8 @@ const std::set<std::string>& known_dictation_keys() {
         "stitch_sentence_pause_seconds", "stitch_lowercase_continuation", "history_size",
         "restore_clipboard", "paste_shortcut", "chinese_variant", "debug_dump_dir",
         "server_url", "vad_model", "preview_model", "preview_threads", "paste_with_shift",
-        "chimes", "notify", "voice_commands", "log_transcripts",
+        "chimes", "notify", "voice_commands", "log_transcripts", "speaker_model",
+        "voice_profile", "voice_profile_threshold",
     };
     return keys;
 }
@@ -464,7 +465,8 @@ std::vector<ConfigIssue> validate_config_data(const ConfigTable& data) {
             issues.push_back({"warning", "dictation", key, "unknown key (ignored; check spelling)"});
         }
     }
-    for (const char* key : {"language", "debug_dump_dir", "server_url", "vad_model", "preview_model"}) {
+    for (const char* key : {"language", "debug_dump_dir", "server_url", "vad_model", "preview_model",
+                            "speaker_model", "voice_profile"}) {
         check_str("dictation", *dictation, key, issues);
     }
     check_str_choice("dictation", *dictation, "button", valid_buttons(), issues);
@@ -487,6 +489,7 @@ std::vector<ConfigIssue> validate_config_data(const ConfigTable& data) {
     check_number("dictation", *dictation, "segment_pad_ms", issues, true, 0);
     check_number("dictation", *dictation, "history_size", issues, true, 1);
     check_number("dictation", *dictation, "preview_threads", issues, true, 1);
+    check_number("dictation", *dictation, "voice_profile_threshold", issues, false, 0, 1);
     for (const char* key : {"haptics", "live_preview", "hud", "warm_mic", "stitch_segments",
                             "stitch_punctuation", "stitch_lowercase_continuation", "restore_clipboard",
                             "paste_with_shift", "chimes", "notify", "voice_commands", "log_transcripts"}) {

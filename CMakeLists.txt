@@ -32,8 +32,14 @@ target_link_libraries(deckvox_commands PUBLIC deckvox_common)
 add_library(deckvox_engine STATIC src/engine.cpp)
 target_link_libraries(deckvox_engine PUBLIC deckvox_common ${CMAKE_DL_LIBS})
 
+add_library(deckvox_chinese STATIC src/chinese.cpp)
+target_link_libraries(deckvox_chinese PUBLIC deckvox_common)
+
+add_library(deckvox_speaker STATIC src/speaker_profile.cpp)
+target_link_libraries(deckvox_speaker PUBLIC deckvox_common ${CMAKE_DL_LIBS})
+
 add_library(deckvox_helpers STATIC src/daemon_helpers.cpp)
-target_link_libraries(deckvox_helpers PUBLIC deckvox_common deckvox_commands deckvox_config)
+target_link_libraries(deckvox_helpers PUBLIC deckvox_chinese deckvox_speaker deckvox_common deckvox_commands deckvox_config)
 
 add_executable(deckvox-server src/server_main.cpp src/server.cpp)
 target_link_libraries(deckvox-server PRIVATE deckvox_engine deckvox_config deckvox_common)
@@ -45,7 +51,7 @@ add_executable(deckvox-hud src/hud.cpp)
 target_link_libraries(deckvox-hud PRIVATE deckvox_common ${CMAKE_DL_LIBS})
 
 add_executable(deckvox src/cli_main.cpp src/cli.cpp)
-target_link_libraries(deckvox PRIVATE deckvox_engine deckvox_config deckvox_common ${CMAKE_DL_LIBS})
+target_link_libraries(deckvox PRIVATE deckvox_helpers deckvox_engine deckvox_config deckvox_common ${CMAKE_DL_LIBS})
 
 install(TARGETS deckvox deckvox-server deckvox-daemon deckvox-hud RUNTIME DESTINATION bin)
 

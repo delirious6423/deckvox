@@ -161,6 +161,23 @@ DaemonConfig load_daemon_config() {
 
     cfg.vad_model_path = resolve_vad_model_path(cfg.dictation, cfg.server);
     cfg.asr_model_path = resolve_asr_model_path(cfg.dictation, cfg.server);
+    cfg.speaker_model_path = resolve_speaker_model_path(cfg.dictation, cfg.server);
+    {
+        std::string vp = cs("DICTATION_VOICE_PROFILE", "voice_profile", "");
+        std::string vpl = lower(trim(vp));
+        if (vpl == "none" || vpl == "off" || vpl == "0" || vpl == "false" || vpl == "disabled") {
+            cfg.voice_profile_path.clear();
+        } else if (vpl.empty()) {
+            cfg.voice_profile_path = default_speaker_profile_path();
+        } else {
+            fs::path p = expand_user(trim(vp));
+            if (!p.is_absolute() && !cfg.config_file.parent_path().empty())
+                p = cfg.config_file.parent_path() / p;
+            cfg.voice_profile_path = p;
+        }
+        cfg.voice_profile_threshold = cfg_float(
+            cfg.dictation, "DICTATION_VOICE_PROFILE_THRESHOLD", "voice_profile_threshold", -1.0);
+    }
 
     cfg.server_url = strip_trailing_slashes(cs("VOICE_SERVER_URL", "server_url", "http://127.0.0.1:8765"));
     cfg.api_token = trim(cfg_str(cfg.server, "VOICE_API_TOKEN", "api_token", ""));
@@ -805,18 +822,6 @@ std::string apply_vocabulary_aliases(const std::string& text,
         out = std::move(next);
     }
     return out;
-}
-
-std::string convert_chinese_variant(const std::string& text, const std::string& variant) {
-    if (text.empty()) return text;
-    std::string v = lower(trim(variant));
-    if (v.empty() || v == "none" || v == "off" || v == "0" || v == "false") return text;
-    static std::atomic<bool> warned{false};
-    if (!warned.exchange(true)) {
-        log_warn("DICTATION_CHINESE_VARIANT=" + v +
-                 " requested, but OpenCC script conversion is not available in the native build");
-    }
-    return text;
 }
 
 // ---- Steam Deck HID / haptics --------------------------------------------
