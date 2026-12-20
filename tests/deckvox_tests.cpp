@@ -583,11 +583,34 @@ void test_daemon_helpers() {
         check(!read_wav_mono_16k(bad, &readback, &err), "wav rejects invalid file");
         // Malformed chunk_len = 0xFFFFFFFF must fail cleanly without overflow/loop.
         {
-            std::string raw("RIFF\x34\x00\x00\x00WAVEJUNK\xFF\xFF\xFF\xFF\x00\x00\x00\x00"
-                            "fmt \x10\x00\x00\x00\x01\x00\x01\x00\x80\x3E\x00\x00"
-                            "\x00\x7D\x00\x00\x02\x00\x10\x00data\x04\x00\x00\x00"
-                            "\x00\x00\x00\x00",
-                            60);
+            std::string raw;
+            auto put16 = [&](uint16_t v) {
+                raw.push_back(static_cast<char>(v & 0xFF));
+                raw.push_back(static_cast<char>((v >> 8) & 0xFF));
+            };
+            auto put32 = [&](uint32_t v) {
+                raw.push_back(static_cast<char>(v & 0xFF));
+                raw.push_back(static_cast<char>((v >> 8) & 0xFF));
+                raw.push_back(static_cast<char>((v >> 16) & 0xFF));
+                raw.push_back(static_cast<char>((v >> 24) & 0xFF));
+            };
+            raw += "RIFF";
+            put32(52);
+            raw += "WAVE";
+            raw += "JUNK";
+            put32(0xFFFFFFFFu);
+            put32(0);
+            raw += "fmt ";
+            put32(16);
+            put16(1);      // PCM
+            put16(1);      // mono
+            put32(16000);  // sample rate
+            put32(32000);  // byte rate
+            put16(2);      // block align
+            put16(16);     // bits per sample
+            raw += "data";
+            put32(4);
+            put32(0);
             fs::path huge_chunk = tmp / "huge_chunk.wav";
             write_file_private(huge_chunk, raw);
             check(!read_wav_mono_16k(huge_chunk, &readback, &err), "wav rejects 0xFFFFFFFF chunk");
