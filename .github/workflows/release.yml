@@ -1,0 +1,167 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release-linux-x86_64:
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify VERSION matches tag
+        run: |
+          tag_version="${GITHUB_REF_NAME#v}"
+          file_version="$(tr -d '[:space:]' < VERSION)"
+          if [[ "$tag_version" != "$file_version" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match VERSION=${file_version}" >&2
+            exit 1
+          fi
+
+      - name: Configure
+        run: |
+          cmake -S . -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DDECKVOX_BUILD_TESTS=ON \
+            -DDECKVOX_SANITIZE=OFF
+
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Run unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Assemble release archive
+        run: |
+          set -euo pipefail
+          stage_root="$(mktemp -d)"
+          stage="${stage_root}/deckvox-${GITHUB_REF_NAME}-linux-x86_64-cpu"
+          mkdir -p "${stage}/bin" "${stage}/lib" "${stage}/models"
+
+          install -m 755 build/deckvox "${stage}/bin/deckvox"
+          install -m 755 build/deckvox-server "${stage}/bin/deckvox-server"
+          install -m 755 build/deckvox-daemon "${stage}/bin/deckvox-daemon"
+          install -m 755 build/deckvox-hud "${stage}/bin/deckvox-hud"
+
+          # Pin the same transcribe.cpp runtime asset that scripts/setup.sh fetches.
+          asset="transcribe-native-0.6.0-linux-x86_64-cpu-vulkan.tar.gz"
+          url="https://github.com/handy-computer/transcribe.cpp/releases/download/v0.6.0/${asset}"
+          sha="6c5825c73f98f7413c66450fabb31e9c3213434f9491356aa78e09ea8964da6d"
+          size="22614272"
+          curl -fSL --retry 3 -o "${stage_root}/${asset}" "${url}"
+          actual_size="$(stat -c %s "${stage_root}/${asset}")"
+          [[ "${actual_size}" == "${size}" ]] || {
+            echo "Runtime size mismatch: ${actual_size} != ${size}" >&2
+            exit 1
+          }
+          actual_sha="$(sha256sum "${stage_root}/${asset}" | awk '{print $1}')"
+          [[ "${actual_sha}" == "${sha}" ]] || {
+            echo "Runtime SHA-256 mismatch: ${actual_sha} != ${sha}" >&2
+            exit 1
+          }
+          mkdir -p "${stage_root}/runtime"
+          tar -xzf "${stage_root}/${asset}" -C "${stage_root}/runtime"
+          lib_file="$(find "${stage_root}/runtime" -type f -name 'libtranscribe.so' -print -quit)"
+          if [[ -z "${lib_file}" ]]; then
+            lib_file="$(find "${stage_root}/runtime" -type f -name 'libtranscribe.so.*' -print -quit)"
+          fi
+          if [[ -z "${lib_file}" ]]; then
+            echo "Runtime archive did not contain libtranscribe.so" >&2
+            exit 1
+          fi
+          lib_dir="$(dirname "${lib_file}")"
+          for entry in "${lib_dir}"/*.so*; do
+            [[ -e "$entry" ]] || continue
+            cp -a "$entry" "${stage}/lib/"
+          done
+          if [[ ! -e "${stage}/lib/libtranscribe.so" ]]; then
+            versioned="$(find "${stage}/lib" -maxdepth 1 -type f -name 'libtranscribe.so.*' -printf '%f\n' | sort -V | tail -n 1)"
+            if [[ -n "${versioned}" ]]; then
+              ln -sfn "${versioned}" "${stage}/lib/libtranscribe.so"
+            fi
+          fi
+
+          # Optional speaker-verification runtime (model weights are fetched by setup.sh).
+          sherpa_asset="sherpa-onnx-v2.0.4-linux-x64-shared-lib.tar.bz2"
+          sherpa_url="https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/${sherpa_asset}"
+          sherpa_sha="aa6c181dc00285bb56ad0c9d7dcce77e536d44e265f96cb87da29cc8761ab242"
+          sherpa_size="10803890"
+          curl -fSL --retry 3 -o "${stage_root}/${sherpa_asset}" "${sherpa_url}"
+          actual_size="$(stat -c %s "${stage_root}/${sherpa_asset}")"
+          [[ "${actual_size}" == "${sherpa_size}" ]] || {
+            echo "Speaker runtime size mismatch: ${actual_size} != ${sherpa_size}" >&2
+            exit 1
+          }
+          actual_sha="$(sha256sum "${stage_root}/${sherpa_asset}" | awk '{print $1}')"
+          [[ "${actual_sha}" == "${sherpa_sha}" ]] || {
+            echo "Speaker runtime SHA-256 mismatch: ${actual_sha} != ${sherpa_sha}" >&2
+            exit 1
+          }
+          mkdir -p "${stage_root}/sherpa"
+          tar -xjf "${stage_root}/${sherpa_asset}" -C "${stage_root}/sherpa"
+          for libname in libsherpa-onnx-c-api.so libonnxruntime.so; do
+            src_file="$(find "${stage_root}/sherpa" \( -type f -o -type l \) -name "${libname}" -print -quit)"
+            if [[ -z "${src_file}" ]]; then
+              echo "Speaker runtime archive missing ${libname}" >&2
+              exit 1
+            fi
+            sherpa_lib_dir="$(dirname "${src_file}")"
+            while IFS= read -r -d '' entry; do
+              cp -a "${entry}" "${stage}/lib/"
+            done < <(find "${sherpa_lib_dir}" -mindepth 1 -maxdepth 1 \( -type f -o -type l \) \( -name "${libname}" -o -name "${libname}.*" \) -print0)
+          done
+
+          touch "${stage}/models/.gitkeep"
+          cp -a scripts "${stage}/scripts"
+          chmod +x "${stage}/scripts/"*.sh
+          cp -a LICENSE THIRD_PARTY_LICENSES.md VERSION README.md CHANGELOG.md "${stage}/"
+          if [[ -d third_party/licenses ]]; then
+            mkdir -p "${stage}/third_party/licenses"
+            cp -a third_party/licenses/. "${stage}/third_party/licenses/"
+          fi
+
+          # Preserve any upstream license/notice files shipped inside the runtime archives.
+          copy_upstream_licenses() {
+            local src_root="$1"
+            local dst_dir="$2"
+            local found_any=0
+            while IFS= read -r -d '' lic; do
+              if [[ "${found_any}" == "0" ]]; then
+                mkdir -p "${dst_dir}"
+                found_any=1
+              fi
+              local rel="${lic#"${src_root}/"}"
+              local flat="${rel//\//__}"
+              cp -a "${lic}" "${dst_dir}/${flat}"
+            done < <(find "${src_root}" -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYING*' \) -print0)
+          }
+          copy_upstream_licenses "${stage_root}/runtime" "${stage}/third_party/licenses/transcribe-runtime"
+          copy_upstream_licenses "${stage_root}/sherpa" "${stage}/third_party/licenses/sherpa-onnx-runtime"
+
+          mkdir -p dist
+          archive_base="deckvox-${GITHUB_REF_NAME}-linux-x86_64-cpu"
+          tar -C "${stage_root}" -czf "dist/${archive_base}.tar.gz" "${archive_base}"
+          (cd "${stage_root}" && zip -qr "${GITHUB_WORKSPACE}/dist/${archive_base}.zip" "${archive_base}")
+          (cd dist && sha256sum "${archive_base}.tar.gz" "${archive_base}.zip" > SHA256SUMS)
+          ls -lh dist
+          rm -rf "${stage_root}"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/* \
+              --title "Deckvox ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

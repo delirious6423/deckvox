@@ -6,16 +6,39 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-### Fixed (swarm review rounds 1-5)
-- Daemon no longer dies on transient clipboard/HUD/thread errors; clipboard restore lifecycle fixed (no stranded transcripts, history only for successful pastes); segment clearing always backspaces (never `Ctrl+Z`); single-instance guard; stitch backspaces fail closed on unknown focus.
-- ASR server: decoded-audio duration cap, ffmpeg stdin-pipe decoding (playlist local-file reads blocked), request guards (body size, Host/Origin, optional `VOICE_API_TOKEN`), OpenAI error envelope, `verbose_json`, cancellation-safe model lock.
-- HUD/CLI/installer hardening: SHM buffer deferral, Wayland wire guards, PID identity checks before signalling, per-invocation CLI command files, systemd unit injection/escaping fixes, `setup.sh` rerun recovery with pinned SHA-256 checksums.
-- Round 3: empty config values no longer collapse to `.` paths; server `[server]` token/models honored by the daemon; generation-scoped pending accounting; HUD redraw-loop fix; atomic CLI command publishing; `poll()`-based ffmpeg streaming; installer IPv6/port/path validation and destination preflight.
-- Round 4: present-but-empty env overrides TOML back to defaults (matching the installer's forwarding contract); worker/HUD failure guards; failed-paste honesty in HUD/voice chains; spoken count `0` is not a command; chunked body limits on all POSTs; `httpx.InvalidURL` handling; QML HUD elides from the left like the native path.
-- Round 5: runtime-dir/config-path empty-value hardening; clipboard restore race closed; dispatch/previewer error isolation; Unicode-digit spoken counts; truncated chunked-body handlers no longer execute; bracketed-IPv6 bind normalization; installer IPv6/loopback validation; setup preflight ordering.
+_No unreleased changes yet._
+
+## [0.4.0] - 2026-12-20
+
+### Changed
+- **Complete native C++17 rewrite:** the HTTP ASR server, dictation daemon, Wayland HUD, CLI, config validation/doctor, logging/runtime helpers, and native test suite are now compiled C++ binaries (`deckvox`, `deckvox-server`, `deckvox-daemon`, `deckvox-hud`). The Python runtime/tooling (`pyproject.toml`, `uv.lock`, `.venv`, `voice_server.py`, `dictation_daemon.py`, `voice_commands.py`, `voice_cli.py`, `wayland_hud.py`, `deckvox_config.py`, `deckvox_version.py`, Python tests/caches) and the QML HUD fallback (`hud_overlay.qml`) have been removed. No Python or virtualenv is required.
+- **ASR/VAD runtime switched to transcribe.cpp + ggml:** dynamically loads `libtranscribe.so` from the pinned transcribe.cpp v0.6.0 Linux x86_64 CPU/Vulkan asset. ASR defaults to **Cohere Transcribe 2.0 Nano GGUF Q6_K** (`cohere-transcribe-2.0-nano-Q6_K.gguf`), with Q8_0 and Q4_K_M selectable via config/env. VAD uses transcribe.cpp's Silero VAD C API with `silero-vad-v6.2-F32.gguf`.
+- **Native Wayland HUD only:** the C++ HUD speaks the Wayland wire protocol directly and dynamically loads Cairo/Pango, with no QML/fallback overlay. If Wayland is unavailable it logs a warning, disables the HUD, and uses desktop notifications. Idle HUD auto-close and signal-respawn handling are preserved, with respawns now reaped safely by the HUD bridge timer thread.
+- **Pinned downloads and native layout:** `scripts/setup.sh` downloads the transcribe.cpp runtime, Silero VAD GGUF, and chosen ASR GGUF into `<root>/lib` and `<root>/models` using staged downloads, byte-size checks, and SHA-256 verification (fail-closed, atomic rename). `scripts/install-user-service.sh` generates units for `<root>/bin/deckvox-server` and `<root>/bin/deckvox-daemon` using shell-only host/port validation (IPv6 normalization, CR/LF rejection, systemd `%` escaping, non-loopback API-token warning). `scripts/dictate-toggle.sh` structurally matches the native `deckvox-daemon`. `scripts/uninstall.sh` retains model/config purge options and adds optional release-only `--purge-binaries`.
+- **Build and CI:** CMake is the primary build (optional lightweight `Makefile`), with native tests and `DECKVOX_SANITIZE` for ASan/UBSan. CI builds/tests with GCC and Clang plus a sanitizer job. Release workflow builds Linux x86_64 CPU archives with `bin/`, `lib/`, empty `models/`, scripts, licenses, and `SHA256SUMS` attached to GitHub Releases.
+- **Footprint:** lazy model load/unload and idle HUD/mic close remain, with active RAM target ~500–700 MB (Q6_K weights ~400–420 MB) and idle RAM ~20–40 MB.
+
+### Added
+- Native OpenCC-compatible Chinese script conversion (`s2twp`, `s2tw`, `s2t`, `s2hk`, `t2s`) bundled as dictionary tables in `src/chinese_tables.inc` backed by `src/chinese.cpp`; Taiwan Traditional phrase conversion now works without Python/OpenCC runtime.
+- Optional personalized voice profile / speaker gate: `deckvox voice enroll|test|status`, CAM++ speaker embedding via pinned sherpa-onnx runtime/model, profile stored at `~/.config/deckvox/voice_profile.json`, and daemon-side background-speaker filtering before ASR.
+- `scripts/setup.sh` downloads pinned speaker runtime + speaker embedding model (`SETUP_SPEAKER=0` skips); config/env keys `speaker_model`, `voice_profile`, `voice_profile_threshold`; installer forwards matching `DICTATION_*` env vars.
+- Third-party attributions/license texts for OpenCC dictionaries, sherpa-onnx, ONNX Runtime, and 3D-Speaker CAM++.
+- Documentation refresh across README, CHANGELOG, THIRD_PARTY_LICENSES, setup/uninstall/installer script comments, and source/header docs for the native runtime, Chinese conversion, speaker-profile workflow, and release layout.
+- Native config validation and diagnostics retained: `deckvox config check` reports invalid values and unknown/misspelled keys; `deckvox doctor` checks models, tools, devices, permissions, services, server health/auth, and stale unit symlinks.
+- Native voice command/punctuation tables retained as C++ (`src/commands_tables.inc`) with `commands_test`-equivalent coverage in `tests/deckvox_tests.cpp` (313+ checks).
+- Native CLI commands: `health`, `load`, `unload`, `toggle`, `cancel`, `paste-last`, `history [--json]`, `transcribe`, `ptt`, `selftest`, `config check`, `doctor`; daemon diagnostics `--test-buttons` and `--test-vad`.
+- Server API preserved: `/health`, `/v1/models`, `/v1/models/load`, `/v1/models/unload`, `/v1/audio/transcriptions`, `/v1/audio/transcriptions/pcm16`, OpenAI error envelope, Host/Origin guards, optional bearer auth, body/duration caps, ffmpeg timeout, and serialized transcribe.cpp compute.
+- Daemon IPC preserved: `dictation.pid`, `daemon.lock`, unique `cli_command.*` files, `SIGUSR1` toggle, `SIGUSR2` stop, `SIGURG` CLI action, runtime `history.json`, `last_transcript.txt`, `hud_state.json`, chimes, HID buttons/haptics, clipboard snapshot/restore, and Wayland HUD bridge.
+
+### Fixed
+- A second daemon instance that fails the single-instance lock no longer deletes the live instance's PID file, CLI command files, HUD state, or runtime directory (ownership is tracked only after `flock` succeeds).
+- Daemon signal handlers are installed and unblocked before publishing `dictation.pid`, closing a startup race where an immediate CLI action could be lost.
+- HUD bridge no longer detaches old reader threads on respawn; the timer thread reaps exited readers before spawning a replacement, preventing use-after-free during shutdown.
+- Startup now loads seeded runtime `history.json`, and `paste-last` uses it (falling back to `last_transcript.txt`) before pasting.
+- Preserved prior hardening: single-instance guard, clipboard restore lifecycle, fail-closed stitch/backspace behavior, ffmpeg stdin-pipe decoding with local-file recursion blocked, HUD status/RMS rendering, systemd unit escaping/injection safety, setup rerun recovery, and present-but-empty env override semantics.
 
 ### Upgrade note
-- Re-run `bash scripts/setup.sh` and `bash scripts/install-user-service.sh` after pulling: generated systemd units and venv dependencies are not refreshed by `git pull` alone.
+- This release removes the Python virtualenv and QML overlay. After pulling, rebuild/reinstall the native binaries (`cmake -S . -B build && cmake --build build && cmake --install build --prefix "$PWD"`), re-run `bash scripts/setup.sh` to download the GGUF models/runtime, and re-run `bash scripts/install-user-service.sh` to regenerate units for `bin/deckvox-server` and `bin/deckvox-daemon`. The old `.venv` and `~/.config/deckvox/config.toml` are not deleted automatically; update `asr_model`/`vad_model` if you had customized the old ONNX paths.
 
 ## [0.3.0] - 2026-12-08
 
